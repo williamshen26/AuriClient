@@ -349,13 +349,9 @@ Now and then Hey Auri has something to tell you, such as planned maintenance or 
 
 Hey Auri Client includes the Home dashboard that Auri sets up on its hubs. It builds itself from your areas and floors: a sidebar with the timers, the alarms, a clock, the weather, the calendar and the shopping list, a tile for each area, and a page for each area. It loads with the client and updates with it, so there's nothing to copy or add as a resource.
 
-To use it, create a dashboard, open it, choose **Edit dashboard**, then **Raw configuration editor** in the menu, and replace everything with:
+Hey Auri Client adds it to the sidebar by itself, as **Home** (`/auri-home`), with a **Sticky Notes** dashboard (`/sticky-notes`) that shows every sticky note. They're read only: they build themselves each time, so there's nothing to edit. To open Home first, set it as the default: **Settings → Dashboards**, the ⋮ next to Home, **Set as default**.
 
-```yaml
-strategy:
-  type: custom:auri-home
-  dashboard_path: auri-home  # the dashboard's URL
-```
+A hub where these two were made by hand (before 0.2.24) has them replaced by the client's at the same addresses, so bookmarks and the default still work; settings in the old one's configuration (another weather, calendar or shopping list entity) are kept. A dashboard of your own at either address is left alone, and the client's isn't added.
 
 It uses three custom cards, **Auri Sticky Note Card**, **auto-entities** and **timer-bar-card**, and the client includes all three, so there's nothing else to install (auto-entities and timer-bar-card are their projects' own releases; their licences are in `custom_components/hey_auri_client/www/THIRD_PARTY_LICENSES.md`). The source is in `dashboard/` in this repository; see its README to change and rebuild it, and for hubs that still have the cards as dashboard resources.
 

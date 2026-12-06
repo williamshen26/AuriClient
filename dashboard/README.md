@@ -172,28 +172,18 @@ runs Hey Auri Client 0.2.14 or later, delete those resources (and the folders, o
 the household's own dashboards uses one, then reload every open dashboard. While both are there the client's copies
 win (they load first; the old copies then fail to register again, a message in the browser console only).
 
-### Creating the dashboard
+### The dashboards on a hub
 
-1. Go to **Settings** → **Dashboards**
-2. Click **Add Dashboard**
-3. Create a blank dashboard:
-   - **Name**: `Home`
-  - **URL Path**: `auri-home`
-   - **Icon**: (optional, e.g., `mdi:home`)
-4. Click **Create**
-
-### Configuring the dashboard strategy
-
-1. Navigate to your new dashboard (`/auri-home/home`)
-2. Click the **pencil icon** to edit
-3. Click the **three dots** (⋮) in the top right
-4. Select **Edit in YAML**
-5. Replace the content with:
+Hey Auri Client (0.2.24 and later) adds both dashboards itself (`custom_components/hey_auri_client/dashboards.py`):
+**Home** at `/auri-home` with `custom:auri-home`, and **Sticky Notes** at `/sticky-notes` with
+`custom:auri-home-stick-note`. They're read only. A hand-made dashboard at either address with the same strategy is
+replaced, keeping its strategy settings (in `.storage/hey_auri_client.dashboards`). To try a strategy with other
+settings, make a dashboard of your own at another address and give it the strategy in its raw configuration:
 
 ```yaml
 strategy:
   type: custom:auri-home
-  dashboard_path: auri-home
+  dashboard_path: my-home   # this dashboard's URL path
   # Optional overrides:
   # weather_entity: weather.forecast_home
   # calendar_entity: calendar.home_calendar
@@ -218,9 +208,7 @@ type: custom:auri-sticky-note-card
 entity: sensor.auri_sticky_note_789d4c6c
 ```
 
-6. Click **Save**
-
-### Setting it as the default (optional)
+### Setting Home as the default
 
 1. Go to **Settings** → **Dashboards**
 2. Find your "Home" dashboard in the list

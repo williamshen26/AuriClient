@@ -48,6 +48,7 @@ from .const import (
 from .conversation.custom_services.timer_services import RUNTIME_TIMERS
 from .conversation.services import async_setup_services
 from .attachments import async_register as async_register_attachments
+from .dashboards import async_setup_dashboards
 from .frontend import async_register_frontend_resources
 from .pictures import EXPIRY_INTERVAL as PICTURE_EXPIRY_INTERVAL, async_expire_pictures
 from .pictures import async_register_view as async_register_pictures_view
@@ -87,6 +88,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     if runtime.get("frontend_resources_registered") is None:
         await async_register_frontend_resources(hass)
+        # The Home and Sticky Notes dashboards (dashboards.py), replacing hand-made ones.
+        await async_setup_dashboards(hass)
         runtime["frontend_resources_registered"] = True
     # The pictures Auri keeps (pictures.py), for the chat, sticky notes and the Media panel.
     async_register_pictures_view(hass)
