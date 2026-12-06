@@ -20,6 +20,7 @@ from ...entities.sticky_note import (
 STICKY_NOTE_STORAGE_VERSION = 1
 STICKY_NOTE_STORAGE_KEY = f"{DOMAIN}_sticky_notes"
 MAX_STICKY_NOTE_CONTENT_LENGTH = 8000
+MAX_NOTE_PICTURES = 3  # attached photos on one note (create_sticky_note's pictures)
 
 
 def _get_runtime(hass: HomeAssistant) -> dict[str, Any]:
@@ -235,15 +236,33 @@ class StickyNoteToolService:
     async def create_sticky_note(self, arguments: dict[str, Any]) -> dict[str, Any]:
         title = str(arguments.get("title", "")).strip()
         markdown = str(arguments.get("markdown", "")).strip()
+        # Photos the user attached in the chat page, by the id in their "[Photo <id>]" (attachments.py).
+        picture_ids = arguments.get("pictures") or []
+        if not isinstance(picture_ids, list):
+            return {"retry": "pictures must be a list of photo ids"}
 
         if not title:
             return {"retry": "title is required"}
-        if not markdown:
+        if not markdown and not picture_ids:
             return {"retry": "markdown is required"}
         if len(markdown) > MAX_STICKY_NOTE_CONTENT_LENGTH:
             return {
                 "retry": f"markdown exceeds max length {MAX_STICKY_NOTE_CONTENT_LENGTH} characters"
             }
+
+        pictures, shown = None, []
+        if picture_ids:
+            from ...pictures import async_get_pictures  # noqa: PLC0415 (pictures imports this module's helpers)
+
+            pictures = await async_get_pictures(self.hass)
+            for picture_id in picture_ids[:MAX_NOTE_PICTURES]:
+                picture = pictures.by_id(str(picture_id).strip())
+                if picture is None:
+                    return {"retry": f"No photo {picture_id}: use the id from the user's [Photo <id>]"}
+                if picture not in shown:
+                    shown.append(picture)
+            # Each photo's lines (the picture and its credit) under the text, as any markdown card shows them.
+            markdown = "\n\n".join([*([markdown] if markdown else []), *(pictures.note_markdown(p) for p in shown)])
 
         try:
             result = await create_auri_sticky_note_native(
@@ -256,7 +275,10 @@ class StickyNoteToolService:
         except HomeAssistantError as err:
             raise ToolExecutionError(str(err)) from err
 
-        return {"success": True, **result}
+        if pictures is not None:
+            for picture in shown:
+                pictures.set_note(picture, result["note_id"])
+        return {"success": True, **result, **({"pictures": len(shown)} if shown else {})}
 
 
 __all__ = [

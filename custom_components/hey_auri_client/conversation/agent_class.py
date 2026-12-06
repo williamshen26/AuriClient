@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable
+import dataclasses
 from datetime import UTC, datetime
 import logging
 from time import monotonic
@@ -32,6 +33,7 @@ from ..const import (
     VOICE_AGENT_ERROR_ACCOUNT_NOT_ACTIVE,
 )
 from .. import timeline
+from ..attachments import ConversationPhotos, async_photos_in_text
 from ..bookings.automatic_mode import stay_context
 from ..bookings.guest_name import async_mark_asked
 from ..cache import reset_processed_entities
@@ -185,6 +187,8 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
         self.tool_executor = LocalToolExecutor(hass, client=self.client)
         # Turns heard from a mic left open after a reply, and how many in a row.
         self.follow_ups = FollowUpTracker()
+        # Photos attached in the Hey Auri chat page, which each conversation's requests carry (attachments.py).
+        self.photos = ConversationPhotos(hass)
         entry.async_on_unload(hass.bus.async_listen(EVENT_AURI_WAKE_WORD, self._async_note_wake))
 
     @callback
@@ -317,6 +321,12 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
 
         conversation_id = user_input.conversation_id or str(uuid.uuid4())
         reset_processed_entities(conversation_id)
+        # Photos attached in the Hey Auri chat page: their links become markers ("[Photo <id>]") before the words go
+        # anywhere (the cloud, memory, the turn log), and the conversation's photos go with every request.
+        with_markers, attached = await async_photos_in_text(self.hass, user_input.text)
+        if attached:
+            user_input = dataclasses.replace(user_input, text=with_markers)
+            await self.photos.async_add(conversation_id, attached)
         heard = self.follow_ups.begin_turn(conversation_id, user_input.device_id, user_input.text)
         if heard.echo:
             # The satellite heard its own reply (ESPHome before 2026.11 can open the mic too early).
@@ -382,6 +392,8 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
         }
         if skill_hints:
             payload["skill_hints"] = skill_hints
+        if photos := self.photos.payload(conversation_id):
+            payload["attachments"] = photos
 
         try:
             response = await self._timed(self.client.send_user_turn(payload))
@@ -444,7 +456,11 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
                         conversation_id=conversation_id,
                     )
 
-                response = await self._timed(self.client.send_tool_results(tool_results_payload))
+                # The model is called again: the conversation's photos go too (not on the fast path above).
+                photos = self.photos.payload(conversation_id)
+                response = await self._timed(self.client.send_tool_results(
+                    {**tool_results_payload, "attachments": photos} if photos else tool_results_payload
+                ))
                 self._note_response(response, turn)
         except (SaaSRequestError, ToolExecutionError, HomeAssistantError) as err:
             _LOGGER.error("Thin frontend request failed: %s", err, exc_info=err)

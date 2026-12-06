@@ -15,6 +15,8 @@
 - Camera views are never kept: show_camera links to the camera itself (picture_services.py). Nor are
   videos: a video is YouTube's thumbnail linking to YouTube (video_block); a guest's video notes are
   listed here only to be cleared with the guests' pictures.
+- Photos the household attaches in the Hey Auri chat page are kept here too, as kind "upload", at most
+  UPLOAD_SIDE across (attachments.py): their short link is /api/hey_auri_client/a/<key> (by_key).
 
 A picture is a guest's when the turn is in guest mode and nobody signed in to Home Assistant asked: a
 household member using the app while the home is in Automatic guest mode keeps theirs.
@@ -52,6 +54,8 @@ _LOGGER = logging.getLogger(__name__)
 FOLDER = ("hey_auri_client", "pictures")
 URL_PREFIX = "/api/hey_auri_client/pictures"
 MAX_SIDE = 1280
+# Photos attached in the chat page: more detail, for reading a label or a receipt.
+UPLOAD_SIDE = 2048
 THUMB_SIDE = 256
 RETENTION = timedelta(days=30)
 EXPIRY_INTERVAL = timedelta(days=1)
@@ -71,7 +75,7 @@ _CREDIT = re.compile(r"<small>.*?</small>", re.S)
 class Picture:
     file: str
     title: str
-    kind: str  # "photo" or "drawing"
+    kind: str  # "photo" (found), "drawing" or "upload" (attached in the chat page)
     guest: bool
     created_at: str
     asked: str = ""
@@ -138,6 +142,16 @@ class AuriPictures:
     def get(self, path: str) -> Picture | None:
         return next((p for p in self._pictures if p.path == path), None)
 
+    def by_key(self, key: str) -> Picture | None:
+        """The picture a short link names (attachments.py): its key is the link."""
+        if not key:
+            return None
+        return next((p for p in self._pictures if p.key and secrets.compare_digest(p.key, key)), None)
+
+    def by_id(self, picture_id: str) -> Picture | None:
+        """The picture a marker names, "[Photo <id>]": its file name without .jpg (attachments.py)."""
+        return next((p for p in self._pictures if p.file == f"{picture_id}.jpg"), None)
+
     def for_path(self, path: str) -> Picture | None:
         """The picture a URL's path shows: the picture or its thumbnail."""
         return self.get(path.replace("thumbs/", "", 1))
@@ -146,14 +160,16 @@ class AuriPictures:
         """The file behind a URL's path, when it's one of ours (nothing else is ever served)."""
         return self.root / path if _PATH.match(path) else None
 
-    async def async_add(self, data: bytes, *, title: str, kind: str, guest: bool, **details: str) -> Picture:
-        """Keep a picture: a JPEG at most MAX_SIDE across, and its thumbnail. ValueError if it isn't a picture."""
+    async def async_add(
+        self, data: bytes, *, title: str, kind: str, guest: bool, max_side: int = MAX_SIDE, **details: str
+    ) -> Picture:
+        """Keep a picture: a JPEG at most max_side across, and its thumbnail. ValueError if it isn't a picture."""
         title = " ".join(str(title or "").split())[:120] or kind
         slug = (slugify(title, separator="-") or "picture")[:40].strip("-") or "picture"
         base = f"{dt_util.now():%Y%m%d-%H%M%S}-{slug}"
         folder = self.root / "guest" if guest else self.root
         async with self._lock:
-            file = await self.hass.async_add_executor_job(_save_files, data, folder, base)
+            file = await self.hass.async_add_executor_job(_save_files, data, folder, base, max_side)
             picture = Picture(
                 file=file, title=title, kind=kind, guest=guest, created_at=dt_util.utcnow().isoformat(), key=link_key(),
                 **{key: str(value) for key, value in details.items() if key in _FIELDS and value},
@@ -344,6 +360,8 @@ def _block(picture: Picture, src: str) -> str:
 def _credit(picture: Picture) -> str:
     if picture.kind == "drawing":
         return "🎨 Auri"
+    if picture.kind == "upload":
+        return "📎 " + html.escape(picture.author) if picture.author else "📎"
     source = "Wikimedia Commons"
     if picture.file_page_url.startswith("https://"):
         source = f'<a href="{html.escape(picture.file_page_url, quote=True)}">{source}</a>'
@@ -354,7 +372,7 @@ def _credit(picture: Picture) -> str:
 # ── Files (in the executor) ──────────────────────────────────────────────────
 
 
-def _save_files(data: bytes, folder: Path, base: str) -> str:
+def _save_files(data: bytes, folder: Path, base: str, max_side: int = MAX_SIDE) -> str:
     from PIL import Image, ImageOps  # noqa: PLC0415 (Home Assistant has Pillow)
 
     try:
@@ -365,7 +383,7 @@ def _save_files(data: bytes, folder: Path, base: str) -> str:
             image = _rgb(image)
     except Exception as err:  # noqa: BLE001 (Pillow raises many kinds)
         raise ValueError(f"Not a picture: {err}") from err
-    image.thumbnail((MAX_SIDE, MAX_SIDE))
+    image.thumbnail((max_side, max_side))
     (folder / "thumbs").mkdir(parents=True, exist_ok=True)
     name = f"{base}.jpg"
     count = 2

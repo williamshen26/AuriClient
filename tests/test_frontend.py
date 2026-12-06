@@ -106,14 +106,58 @@ def test_videos_in_the_chat_play_with_the_notes_player_and_otherwise_open_youtub
     assert "event.ctrlKey || event.metaKey || event.shiftKey || event.altKey" in chat  # a new tab when asked
 
 
-async def _register(monkeypatch) -> tuple[MagicMock, list[str]]:
+async def _register(monkeypatch, panels: list[dict] | None = None) -> tuple[MagicMock, list[str]]:
     added: list[str] = []
     monkeypatch.setattr(frontend, "add_extra_js_url", lambda hass, url: added.append(url))
+    monkeypatch.setattr(
+        frontend, "async_register_built_in_panel", lambda hass, **kwargs: (panels if panels is not None else []).append(kwargs)
+    )
     hass = MagicMock()
     hass.http.async_register_static_paths = AsyncMock()
     hass.async_add_executor_job = AsyncMock(side_effect=lambda func, *args: func(*args))
     await frontend.async_register_frontend_resources(hass)
     return hass, added
+
+
+async def test_the_chat_page_is_in_the_sidebar_for_everyone_with_the_page_files_url(monkeypatch):
+    # The phone apps open their own Assist screen from Home Assistant's Assist button: the chat page is how photos
+    # reach Auri there (plan auri-chat-attachments.md).
+    panels: list[dict] = []
+    _, added = await _register(monkeypatch, panels)
+    [panel] = panels
+    [chat] = [url for url in added if urlsplit(url).path.endswith("/auri-chat.js")]
+    assert panel["frontend_url_path"] == "hey-auri" and panel["require_admin"] is False
+    assert panel["component_name"] == "custom" and panel["sidebar_title"] == "Hey Auri"
+    assert panel["config"]["_panel_custom"] == {"name": "auri-chat-panel", "module_url": chat, "embed_iframe": False,
+                                                "trust_external": False}
+
+
+def test_the_chat_keeps_the_persons_words_as_text_and_steps_aside_for_an_older_copy():
+    source = (WWW / "auri-chat.js").read_text(encoding="utf-8")
+    for name in ("auri-chat", "auri-chat-panel", "auri-chat-card"):
+        assert f'if (!customElements.get("{name}"))' in source, name
+    assert "innerHTML" not in source  # the person's words only as text; Auri's through ha-markdown
+    assert 'type: "conversation/process"' in source and 'type: "hey_auri_client/chat_agents"' in source
+    assert "/api/hey_auri_client/attachments" in source and "fetchWithAuth" in source
+    assert "event.isComposing" in source  # Enter never sends a word still being composed (Chinese input)
+
+
+def test_the_chats_voice_works_as_home_assistants_own_chat():
+    # Checked in headless Chrome with a fake microphone against a stand-in Home Assistant (2026-12-05): these guard
+    # the parts Home Assistant's pipeline relies on.
+    source = (WWW / "auri-chat.js").read_text(encoding="utf-8")
+    assert "window.isSecureContext" in source  # browsers give the microphone only to secure pages
+    # Speech-to-text only: the words then go out like a typed message, with the photos.
+    assert 'type: "assist_pipeline/run",\n        start_stage: "stt",\n        end_stage: "stt",' in source
+    assert "input: { sample_rate: voice.sampleRate }" in source  # Home Assistant resamples to 16 kHz
+    # Binary frames: the run's handler id first, then the audio; an empty frame ends it.
+    assert "bytes[0] = voice.handlerId;" in source and "this._sendAudio(voice, new Int16Array(0));" in source
+    assert 'event?.type === "stt-vad-end"' in source and 'event?.type === "stt-end"' in source
+    # The reply spoken by the same pipeline, without its pictures; muting is kept per browser.
+    assert 'start_stage: "tts", end_stage: "tts", input: { text: words }' in source
+    assert "auriChatSpeakable(text)" in source and 'const AURI_CHAT_SPEAK_KEY = "hey-auri-chat-speak";' in source
+    # The pipeline whose conversation agent is Hey Auri's, before the preferred one.
+    assert "pipeline.conversation_engine === this._agentId" in source
 
 
 async def test_every_file_is_served_and_only_the_page_files_load_on_every_page(monkeypatch):

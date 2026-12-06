@@ -1,13 +1,14 @@
 """Serves this integration's bundled frontend files: the Home dashboard's strategies (dashboard/ in the repository,
-built into www/auri-dashboard.js), the session QR card, the sticky note card, and the two community cards the
-dashboards build with (auto-entities and timer-bar-card; licences in www/THIRD_PARTY_LICENSES.md)."""
+built into www/auri-dashboard.js), the session QR card, the sticky note card, the Hey Auri chat page and card, and
+the two community cards the dashboards build with (auto-entities and timer-bar-card; licences in
+www/THIRD_PARTY_LICENSES.md). The chat page is also a sidebar item ("Hey Auri") for every signed-in person."""
 from __future__ import annotations
 
 import hashlib
 from pathlib import Path
 from urllib.parse import urlencode
 
-from homeassistant.components.frontend import add_extra_js_url
+from homeassistant.components.frontend import add_extra_js_url, async_register_built_in_panel
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import HomeAssistant
 
@@ -22,7 +23,12 @@ _PAGE_FILES = (
     "auri-dashboard.js",
     "auri-sticky-note-card.js",  # the sticky note card (the Home dashboard and the Sticky Notes view), and Auri's
     # videos playing in the chat, which needs to be on every page
+    "auri-chat.js",  # the Hey Auri chat: the sidebar page (CHAT_PANEL) and a card for dashboards
 )
+_CHAT_FILE = "auri-chat.js"
+# The chat page in the sidebar, for everyone signed in (not only administrators). It's a page of its own because the
+# phone apps hand Home Assistant's Assist button to their own Assist screen, where nothing can be added.
+CHAT_PANEL = "hey-auri"
 _DASHBOARD_BUNDLE = "auri-dashboard.js"
 # Served too, but loaded by the dashboards' strategies when they generate (dashboard/helpers/communityCards.js),
 # never on every page: timer-bar-card, loaded at page start, builds a hidden Lovelace panel before Home Assistant
@@ -64,4 +70,17 @@ async def async_register_frontend_resources(hass: HomeAssistant) -> None:
         if name == _DASHBOARD_BUNDLE:
             # Read by communityCards.js: a card's new version gives the bundle a new URL, and the card one too.
             query.update(card_versions)
-        add_extra_js_url(hass, f"/{DOMAIN}/{name}?{urlencode(query)}")
+        url = f"/{DOMAIN}/{name}?{urlencode(query)}"
+        add_extra_js_url(hass, url)
+        if name == _CHAT_FILE:
+            # The same URL as on every page, so the browser loads the file once.
+            async_register_built_in_panel(
+                hass,
+                component_name="custom",
+                sidebar_title="Hey Auri",
+                sidebar_icon="mdi:chat-processing-outline",
+                frontend_url_path=CHAT_PANEL,
+                config={"_panel_custom": {"name": "auri-chat-panel", "module_url": url, "embed_iframe": False,
+                                          "trust_external": False}},
+                require_admin=False,
+            )
