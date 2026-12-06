@@ -178,8 +178,8 @@
       "fix_flow": {
         "step": {
           "names": {
-            "title": "Names spelled two ways",
-            "description": "Speech-to-text sometimes spells a name differently from one time to the next, and Auri then remembers two pets or people where there's one. These names are a letter or so apart: {names}.\n\nFor each, choose whether it's the same one, and how it's spelled, or two. The same one keeps both spellings, so either name finds it, and everything Auri remembers about each is kept. Leave Not sure yet to be asked again later."
+            "title": "One pet or person, two names",
+            "description": "Auri may remember two pets or people where there's one: speech-to-text sometimes spells a name differently from one time to the next, and the same one can come up under a name in another language or a nickname (莉莉安 or Lily for Lillian). These may be one: {names}.\n\nFor each, choose whether it's the same one, and which name to keep, or two. The same one keeps both names, so either finds it, and everything Auri remembers about each is kept. For someone in Home Assistant, the other name is also added to their aliases (Settings → Devices & services → Entities → the person → Voice assistants → Aliases), where you can remove it. Leave Not sure yet to be asked again later."
           }
         },
         "abort": {

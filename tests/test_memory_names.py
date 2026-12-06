@@ -14,8 +14,14 @@ from custom_components.hey_auri_client.memory.names import (  # noqa: E402
     names_form,
     names_text,
     similar_names,
+    language_pairs,
+    name_candidates,
+    space_pairs,
+    _exact_matches,
 )
 from custom_components.hey_auri_client.memory.recall import SubjectEntity  # noqa: E402
+
+from types import SimpleNamespace  # noqa: E402
 
 
 def _entity(entity_id: int, kind: str, name: str, *aliases: str) -> SubjectEntity:
@@ -96,3 +102,57 @@ def test_the_question_changes_nothing_until_answered():
     # spelling can be the right one, but the pet is what stays: it takes the topic's spelling.
     assert merges == [Merge(2, 1), Merge(13, 12, "Biscit")] and different == ["10-11"]
     assert name_answers(pairs, {"Biscit and Biscuit": "same:13"}) == ([Merge(13, 12)], [])
+
+
+
+# ── Names in another language or nicknames (the memory model's matches, AuriService /memory/names) ──────────
+
+
+def _space(*entities: SubjectEntity, person_ids: dict[str, int] | None = None) -> SimpleNamespace:
+    return SimpleNamespace(entities=list(entities), person_ids=person_ids or {})
+
+
+def test_the_memory_models_matches_are_asked_about_until_answered():
+    lillian, liliyan, will = _entity(1, "person", "Lillian"), _entity(10, "person", "莉莉安"), _entity(2, "person", "Will")
+    biscuit, bingan = _entity(3, "pet", "Biscuit"), _entity(11, "pet", "饼干")
+    space = _space(lillian, liliyan, will, biscuit, bingan, person_ids={"person.lillian": 1, "person.will": 2})
+    pending = [
+        {"candidate": 10, "member": 1, "why": "Lillian in Chinese"},
+        {"candidate": 11, "member": 3, "why": "biscuit in Chinese"},
+        {"candidate": 99, "member": 1, "why": "merged away since"},
+        {"candidate": 10, "member": 3, "why": "a person with a pet"},
+        {"candidate": 2, "member": 1, "why": "two Home Assistant persons"},
+        "not a pair",
+    ]
+
+    pairs = language_pairs(space, pending, answered=set())
+
+    assert [(pair.first.name, pair.second.name, pair.why) for pair in pairs] == [
+        ("莉莉安", "Lillian", "Lillian in Chinese"), ("饼干", "Biscuit", "biscuit in Chinese")]
+    assert pairs[0].linked is lillian and pairs[1].linked is None  # Lillian's name comes from Home Assistant
+    assert names_text(pairs) == "莉莉安 and Lillian; 饼干 and Biscuit"
+    # Answered (the same, or two) and they're not asked again; with spellings a letter apart, each pair once.
+    assert [pair.key for pair in language_pairs(space, pending, answered={"1-10"})] == ["3-11"]
+    lilian = _entity(12, "person", "Lilian")
+    space.entities.append(lilian)
+    both = space_pairs(space, set(), pending + [{"candidate": 12, "member": 1, "why": "a nickname"}])
+    assert [pair.key for pair in both] == ["1-12", "1-10", "3-11"]
+
+
+def test_candidates_are_the_people_and_pets_not_checked_yet():
+    space = _space(_entity(1, "person", "Lillian", "Lily"), _entity(2, "pet", "Biscuit"), _entity(10, "person", "莉莉安"),
+                   _entity(11, "pet", "饼干"), _entity(12, "topic", "piano"), person_ids={"person.lillian": 1})
+
+    members, candidates = name_candidates(space, checked={2})
+
+    assert [item["name"] for item in members] == ["Lillian", "Biscuit"]  # Home Assistant persons and those checked
+    assert members[0]["aliases"] == ["Lily"]
+    assert [item["name"] for item in candidates] == ["莉莉安", "饼干"]  # topics aren't names
+
+
+def test_a_name_typed_in_home_assistant_is_matched_without_the_model():
+    members = [{"id": 1, "name": "Lillian", "kind": "person", "aliases": ["莉莉安"]}]
+    candidates = [{"id": 10, "name": "莉莉安", "kind": "person", "aliases": []},
+                  {"id": 11, "name": "莉莉安", "kind": "pet", "aliases": []}]
+
+    assert _exact_matches(members, candidates) == [{"candidate": 10, "member": 1, "why": "another name of Lillian"}]

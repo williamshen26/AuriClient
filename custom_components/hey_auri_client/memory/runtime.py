@@ -297,6 +297,15 @@ class MemoryRuntime:
         if allowed:
             async_register_exam_action(self.hass)
 
+    async def _async_find_names(self) -> None:
+        """Ask the memory model about names it hasn't seen (names.async_find_name_matches); never stops memory."""
+        from .names import async_find_name_matches  # pylint: disable=import-outside-toplevel
+
+        try:
+            await async_find_name_matches(self)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Couldn't check new names for other languages: %s", err)
+
     async def _async_check_names(self) -> None:
         """The Repairs notice for names that may be one pet or person spelled two ways."""
         from .names import async_update_names_issue  # pylint: disable=import-outside-toplevel
@@ -459,7 +468,7 @@ class MemoryRuntime:
     def household_names(self) -> list[str]:
         return self.owner.household_names()
 
-    def household_roster(self) -> list[dict[str, str]]:
+    def household_roster(self) -> list[dict[str, Any]]:
         return self.owner.household_roster()
 
     async def async_backfill_embeddings(self, *, max_batches: int = 3) -> int:
@@ -568,6 +577,8 @@ class MemoryRuntime:
         for space in self._spaces():
             space.invalidate()
             await space.async_refresh_entities()
+        # The run may have learned a name that's a household member's in another language, or a nickname (names.py).
+        await self._async_find_names()
         # The run may have learned a name spelled another way.
         await self._async_check_names()
         self._notify()

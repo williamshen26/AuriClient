@@ -12,7 +12,9 @@
 //   and answers with its short link. A message goes out as its words plus ![](link) for each photo: the hub turns the
 //   links into markers and shows Auri the photos.
 // - The person's words reach the page only as text; Auri's replies go through Home Assistant's ha-markdown, which
-//   sanitizes them. A YouTube video in a reply plays in place (the end of auri-sticky-note-card.js).
+//   sanitizes them. A YouTube video in a reply comes as YouTube's player, which one tap plays (auriChatVideo); Home
+//   Assistant's own chat shows its thumbnail instead (the end of auri-sticky-note-card.js). Messages keep their
+//   elements as the chat moves on (_messageNode, _place), so a video goes on playing.
 // - The chat is kept for the browser tab, per person (sessionStorage), so it's still there after moving around.
 // - Voice, as Home Assistant's own chat does it: the mic records 16-bit audio (an AudioWorklet), and Home Assistant's
 //   speech-to-text turns it into words (assist_pipeline/run from "stt" to "stt", the audio as binary frames that start
@@ -109,7 +111,7 @@ const AURI_CHAT_STYLE = `
   .log-inner {
     box-sizing: border-box;
     min-height: 100%;
-    padding: 16px;
+    padding: 16px calc(16px + var(--auri-chat-right-inset, 0px)) 16px calc(16px + var(--auri-chat-left-inset, 0px));
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -152,6 +154,21 @@ const AURI_CHAT_STYLE = `
   }
   .msg ha-markdown {
     display: block;
+  }
+  .msg .video {
+    width: 480px;
+    max-width: 100%;
+    aspect-ratio: 16 / 9;
+    margin: 4px 0;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #000;
+  }
+  .msg .video iframe {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: 0;
   }
   .photos {
     display: flex;
@@ -206,7 +223,8 @@ const AURI_CHAT_STYLE = `
   .composer {
     flex: 0 0 auto;
     border-top: 1px solid var(--divider-color);
-    padding: 8px 12px calc(8px + var(--auri-chat-bottom-inset, 0px));
+    padding: 8px calc(12px + var(--auri-chat-right-inset, 0px)) calc(8px + var(--auri-chat-bottom-inset, 0px))
+      calc(12px + var(--auri-chat-left-inset, 0px));
     background: var(--card-background-color, var(--primary-background-color));
   }
   .chips {
@@ -381,6 +399,51 @@ function auriChatMarkdown(content) {
   return element;
 }
 
+// pictures.py `video_block`: YouTube's thumbnail linking to the video (the same 11-character id), then its credit.
+// Home Assistant's own chat drops players from replies, so a video arrives there as its thumbnail, and a tap puts the
+// player in (the end of auri-sticky-note-card.js); YouTube's player on a phone then waits for a second tap. This page
+// draws its own replies, so the player goes straight in: one tap plays it.
+const AURI_CHAT_VIDEO_BLOCK =
+  /\[!\[([^\]\n]*)\]\(https:\/\/i\.ytimg\.com\/vi\/([A-Za-z0-9_-]{11})\/hqdefault\.jpg\)\]\(https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})\)(?:\n(<small>[^\n]*<\/small>))?/g;
+
+// A reply as its markdown and its videos, in order: [{ markdown }, { video: { id, title, credit } }, ...].
+function auriChatReplyParts(text) {
+  const parts = [];
+  let at = 0;
+  for (const match of text.matchAll(AURI_CHAT_VIDEO_BLOCK)) {
+    if (match[2] !== match[3]) {
+      continue;
+    }
+    if (match.index > at) {
+      parts.push({ markdown: text.slice(at, match.index) });
+    }
+    parts.push({ video: { id: match[2], title: match[1].replace(/^▶\s*/, "").trim(), credit: match[4] || "" } });
+    at = match.index + match[0].length;
+  }
+  if (at < text.length) {
+    parts.push({ markdown: text.slice(at) });
+  }
+  return parts;
+}
+
+// YouTube's player (no cookies before it plays), then the video's title, channel and YouTube link. A player loads as
+// it comes near the screen, so older replies' videos wait until scrolled to.
+function auriChatVideo({ id, title, credit }) {
+  const box = document.createElement("div");
+  box.className = "video";
+  const frame = document.createElement("iframe");
+  frame.title = title || "YouTube video";
+  frame.loading = "lazy";
+  frame.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
+  frame.allowFullscreen = true;
+  // Home Assistant's pages send no referrer (Referrer-Policy: no-referrer), and YouTube's player won't play without
+  // one ("Error 153"). This frame sends the page's origin, nothing more.
+  frame.referrerPolicy = "strict-origin-when-cross-origin";
+  frame.src = `https://www.youtube-nocookie.com/embed/${id}?rel=0&playsinline=1`;
+  box.appendChild(frame);
+  return credit ? [box, auriChatMarkdown(credit)] : [box];
+}
+
 // Home Assistant loads ha-markdown with its markdown card: outside a dashboard (this page), ask for one.
 let auriChatMarkdownLoading;
 function auriChatLoadMarkdown() {
@@ -496,6 +559,7 @@ class AuriChat extends HTMLElement {
     this._agentChecked = false;
     this._conversationId = null;
     this._messages = [];
+    this._nodes = new WeakMap(); // each message → its element (_messageNode)
     this._chips = [];
     this._busy = false;
     this._storeKey = null;
@@ -544,6 +608,11 @@ class AuriChat extends HTMLElement {
 
   get hass() {
     return this._hass;
+  }
+
+  // Whether the message box has the focus: on a phone, its keyboard is up.
+  get typing() {
+    return Boolean(this.shadowRoot) && this.shadowRoot.activeElement === this._input;
   }
 
   // From the card's or the page's header.
@@ -1312,7 +1381,7 @@ class AuriChat extends HTMLElement {
       items.push(empty);
     }
     for (const message of this._messages) {
-      items.push(this._message(message));
+      items.push(this._messageNode(message));
     }
     if (this._busy) {
       const thinking = document.createElement("div");
@@ -1324,15 +1393,51 @@ class AuriChat extends HTMLElement {
       thinking.appendChild(dots);
       items.push(thinking);
     }
-    this._logInner.replaceChildren(...items);
+    this._place(items);
     this._scrollDown();
+  }
+
+  // Each message keeps its element while it's drawn the same way (messages don't change once added), so a video
+  // that's playing goes on playing as the chat moves on.
+  _messageNode(message) {
+    const markdown = Boolean(customElements.get("ha-markdown"));
+    const kept = this._nodes.get(message);
+    if (kept && kept.markdown === markdown) {
+      return kept.node;
+    }
+    const node = this._message(message);
+    this._nodes.set(message, { node, markdown });
+    return node;
+  }
+
+  // The log's elements become items, in order, without taking out the ones that stay: a player taken out of the page
+  // reloads, and stops.
+  _place(items) {
+    const wanted = new Set(items);
+    for (const child of [...this._logInner.children]) {
+      if (!wanted.has(child)) {
+        child.remove();
+      }
+    }
+    items.forEach((node, index) => {
+      const current = this._logInner.children[index];
+      if (current !== node) {
+        this._logInner.insertBefore(node, current || null);
+      }
+    });
   }
 
   _message(message) {
     const box = document.createElement("div");
     box.className = `msg ${message.who}${message.error ? " error" : ""}`;
     if (message.who === "auri" && !message.error && !message.notice && customElements.get("ha-markdown")) {
-      box.appendChild(auriChatMarkdown(message.text));
+      for (const part of auriChatReplyParts(message.text)) {
+        if (part.video) {
+          box.append(...auriChatVideo(part.video));
+        } else if (part.markdown.trim()) {
+          box.appendChild(auriChatMarkdown(part.markdown));
+        }
+      }
       return box;
     }
     if (message.text) {
@@ -1384,7 +1489,14 @@ class AuriChatPanel extends HTMLElement {
     const root = this.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     style.textContent = `
+      /* The page keeps clear of the status bar, the home indicator and the notch itself (it's registered with
+         handle_safe_area, so Home Assistant doesn't pad it too), with Home Assistant's own values: the app's, or the
+         browser's. On the left, none beside a docked sidebar, which has it. */
       :host {
+        --auri-inset-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+        --auri-inset-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+        --auri-inset-left: var(--safe-area-content-inset-left, var(--safe-area-inset-left, env(safe-area-inset-left, 0px)));
+        --auri-inset-right: var(--safe-area-content-inset-right, var(--safe-area-inset-right, env(safe-area-inset-right, 0px)));
         display: flex;
         flex-direction: column;
         height: 100vh;
@@ -1397,8 +1509,7 @@ class AuriChatPanel extends HTMLElement {
         align-items: center;
         gap: 4px;
         height: var(--header-height, 56px);
-        padding: 0 8px 0 4px;
-        padding-top: env(safe-area-inset-top);
+        padding: var(--auri-inset-top) calc(8px + var(--auri-inset-right)) 0 calc(4px + var(--auri-inset-left));
         background: var(--app-header-background-color, var(--primary-color));
         color: var(--app-header-text-color, var(--text-primary-color, #fff));
         border-bottom: var(--app-header-border-bottom, none);
@@ -1432,7 +1543,13 @@ class AuriChatPanel extends HTMLElement {
         width: 100%;
         max-width: 900px;
         margin: 0 auto;
-        --auri-chat-bottom-inset: env(safe-area-inset-bottom);
+        --auri-chat-bottom-inset: var(--auri-inset-bottom);
+        --auri-chat-left-inset: var(--auri-inset-left);
+        --auri-chat-right-inset: var(--auri-inset-right);
+      }
+      /* The keyboard covers the home indicator: the message box sits right on it. */
+      :host([keyboard]) auri-chat {
+        --auri-chat-bottom-inset: 0px;
       }
     `;
     const toolbar = document.createElement("div");
@@ -1459,6 +1576,104 @@ class AuriChatPanel extends HTMLElement {
     this._chat = document.createElement("auri-chat");
     root.append(style, toolbar, this._chat);
     this._renderSpeak();
+    this._shift = 0; // how far the page is moved down to where iOS scrolled it, while the keyboard is up
+    this._touches = 0;
+    this._fit = () => this._fitViewport();
+    this._settleSoon = () => this._settle();
+    this._touchDown = (event) => {
+      this._touches = event.touches.length;
+    };
+    this._touchUp = (event) => {
+      this._touches = event.touches.length;
+      if (!this._touches) {
+        this._settle();
+      }
+    };
+  }
+
+  // iOS moves the whole page to show the message box above the keyboard. While the keyboard is up, the page takes the
+  // part of the screen above it, wherever iOS scrolled to, so the header stays in view and the message box sits on the
+  // keyboard. Otherwise a page that fits the screen has nothing to scroll, so if iOS leaves it moved (after the
+  // keyboard goes, or coming back to the app) it's put back; one taller than the screen is left for the user to scroll.
+  connectedCallback() {
+    const viewport = window.visualViewport;
+    viewport?.addEventListener("resize", this._fit);
+    viewport?.addEventListener("scroll", this._fit);
+    window.addEventListener("scroll", this._fit, { passive: true });
+    window.addEventListener("resize", this._fit);
+    window.addEventListener("pageshow", this._settleSoon);
+    window.addEventListener("touchstart", this._touchDown, { passive: true });
+    window.addEventListener("touchend", this._touchUp, { passive: true });
+    window.addEventListener("touchcancel", this._touchUp, { passive: true });
+    document.addEventListener("visibilitychange", this._settleSoon);
+    this.addEventListener("focusin", this._fit);
+    this.addEventListener("focusout", this._settleSoon);
+    this._settle();
+  }
+
+  disconnectedCallback() {
+    const viewport = window.visualViewport;
+    viewport?.removeEventListener("resize", this._fit);
+    viewport?.removeEventListener("scroll", this._fit);
+    window.removeEventListener("scroll", this._fit);
+    window.removeEventListener("resize", this._fit);
+    window.removeEventListener("pageshow", this._settleSoon);
+    window.removeEventListener("touchstart", this._touchDown);
+    window.removeEventListener("touchend", this._touchUp);
+    window.removeEventListener("touchcancel", this._touchUp);
+    document.removeEventListener("visibilitychange", this._settleSoon);
+    this.removeEventListener("focusin", this._fit);
+    this.removeEventListener("focusout", this._settleSoon);
+    clearTimeout(this._settleTimer);
+    this._unfit();
+  }
+
+  _fitViewport() {
+    const viewport = window.visualViewport;
+    const typing = this._chat.typing;
+    if (viewport && typing && window.innerHeight - viewport.height > 80) {
+      // The keyboard is up: the page takes the part of the screen above it, so the header stays in view and the
+      // message box sits on the keyboard.
+      const naturalTop = this.getBoundingClientRect().top + window.scrollY - this._shift;
+      const visibleTop = viewport.pageTop ?? window.scrollY + viewport.offsetTop;
+      this._shift = Math.max(0, Math.round(visibleTop - naturalTop));
+      this.style.height = `${Math.round(viewport.height)}px`;
+      this.style.transform = this._shift ? `translateY(${this._shift}px)` : "";
+      this.setAttribute("keyboard", "");
+      return;
+    }
+    if (this.hasAttribute("keyboard")) {
+      this._unfit();
+    }
+    // Not while a finger is on the screen (a scroll or a pull to refresh), nor while the keyboard is coming up.
+    if (typing || this._touches || document.visibilityState === "hidden") {
+      return;
+    }
+    const fits = document.documentElement.scrollHeight <= window.innerHeight + 1;
+    if (fits && (window.scrollX || window.scrollY)) {
+      window.scrollTo(0, 0);
+    }
+  }
+
+  _unfit() {
+    this._shift = 0;
+    this.style.height = "";
+    this.style.transform = "";
+    this.removeAttribute("keyboard");
+  }
+
+  // Now, and a few times over the next second: the keyboard and the app take a moment to settle.
+  _settle() {
+    clearTimeout(this._settleTimer);
+    let round = 0;
+    const again = () => {
+      this._fitViewport();
+      round += 1;
+      if (round < 4) {
+        this._settleTimer = setTimeout(again, 120 * round);
+      }
+    };
+    again();
   }
 
   _renderSpeak() {

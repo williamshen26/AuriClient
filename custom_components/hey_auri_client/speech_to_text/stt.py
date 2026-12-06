@@ -37,6 +37,7 @@ from ..exceptions import SaaSRequestError
 from ..helpers import get_timeout_seconds
 from ..metric_service import RequestLatencyMetricService
 from ..saas_client import SaaSClient
+from .keywords import async_stt_keywords
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -143,6 +144,13 @@ class AuriSpeechToTextEntity(stt.SpeechToTextEntity):
             language = DEFAULT_STT_LANGUAGE
 
         buffered_audio = bytearray()
+        # The home's names, rooms and devices, for speech-to-text to expect (keywords.py). Never a reason not to
+        # listen: without them the session goes as before.
+        try:
+            keywords = async_stt_keywords(self.hass, self.entry)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Speech-to-text keywords skipped: %s", err)
+            keywords = []
 
         try:
             streaming_result = await self._client.stream_realtime_transcription(
@@ -151,6 +159,7 @@ class AuriSpeechToTextEntity(stt.SpeechToTextEntity):
                 language=language,
                 client_session_id=session_id,
                 on_words=self._words_handler(),
+                keywords=keywords,
             )
             buffered_audio.extend(streaming_result.buffered_audio)
             if streaming_result.error_no == ERROR_NO_AUTHENTICATION:
@@ -232,6 +241,7 @@ class AuriSpeechToTextEntity(stt.SpeechToTextEntity):
                 fields={
                     "pipeline_id": DEFAULT_STT_PIPELINE_ID,
                     "language": language,
+                    **({"keywords": json.dumps(keywords, ensure_ascii=False)} if keywords else {}),
                 },
                 audio=prepared_audio,
                 filename=filename,

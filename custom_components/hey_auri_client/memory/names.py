@@ -1,4 +1,4 @@
-"""One pet (or person) under two spellings: find them, ask the household once, merge the answer.
+"""One pet (or person) under two names: find them, ask the household once, merge the answer.
 
 Speech-to-text spells an uncommon name differently from one time to the next
 (Cleo and Clio), so memory can end up with two pets, or two people Home
@@ -8,10 +8,17 @@ worse than leaving one split. So the household is asked, through a Repairs
 notice: the same pet, and which spelling is right, or two? "The same" makes
 them one subject that keeps the other spelling, so either name finds it.
 "Two" is remembered, and that pair is never asked about again.
+
+A name in another language or script, or a nickname (莉莉安 or Lily for Lillian, 饼干 for a dog called Biscuit), is
+nothing like a spelling a letter apart. After each nightly run the memory model is asked once about each name not
+checked before (async_find_name_matches, AuriService /memory/names); the pairs it finds wait in NAME_MATCHES and join
+the same notice. A "same" with a Home Assistant person also adds the other name to the person's aliases there
+(Settings → the person → Voice assistants → Aliases), where the household can see and remove it.
 """
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+import logging
 from typing import TYPE_CHECKING, Any, NamedTuple
 import unicodedata
 
@@ -19,10 +26,13 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import issue_registry as ir, selector
+from homeassistant.helpers import entity_registry as er, issue_registry as ir, selector
 
 from ..const import DOMAIN
+from .api import MemoryApiError
 from .recall import SubjectEntity
+
+_LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .runtime import MemoryRuntime
@@ -33,6 +43,14 @@ SIMILAR_NAMES_ISSUE = "similar_names"
 # Meta key: the pairs the household said are two ("<smaller id>-<larger id>").
 DIFFERENT_NAMES = "different_names"
 MAX_PAIRS = 10
+# Meta keys: the pairs the memory model found, waiting for the household ([{"candidate", "member", "why"}]); the
+# subjects already checked with it (ids: each name costs one check); and the other names written to Home Assistant
+# persons ({entity_id: [names]}, so one the household removes there isn't offered again: space.ha_alias_removed).
+NAME_MATCHES = "name_matches"
+CHECKED_NAMES = "checked_names"
+WRITTEN_ALIASES = "written_aliases"
+MAX_NAME_CANDIDATES = 30
+MAX_NAME_MEMBERS = 60
 SAME = "same:"
 DIFFERENT = "different"
 UNSURE = "unsure"
@@ -44,11 +62,13 @@ _MIN_TOPIC_LETTERS = 4
 
 
 class NamePair(NamedTuple):
-    """Two subjects whose names are a letter or so apart. linked is the Home Assistant person, if one is."""
+    """Two subjects that may be one: names a letter or so apart, or (with why) the memory model's match in another
+    language or a nickname. linked is the Home Assistant person, if one is."""
 
     first: SubjectEntity
     second: SubjectEntity
     linked: SubjectEntity | None
+    why: str = ""
 
     @property
     def key(self) -> str:
@@ -258,21 +278,187 @@ async def async_name_pairs(runtime: "MemoryRuntime") -> list[NamePair]:
     store = space.store
     if store is None or not runtime.enabled:
         return []
-    answered = set(await runtime.hass.async_add_executor_job(store.get_meta, DIFFERENT_NAMES) or [])
-    return space_pairs(space, answered)
+
+    def load() -> tuple[set[str], list[Any]]:
+        return set(store.get_meta(DIFFERENT_NAMES) or []), list(store.get_meta(NAME_MATCHES) or [])
+
+    answered, pending = await runtime.hass.async_add_executor_job(load)
+    return space_pairs(space, answered, pending)
 
 
-def space_pairs(space: "MemorySpace", answered: set[str]) -> list[NamePair]:
-    return similar_names(space.entities, set(space.person_ids.values()), answered)
+def space_pairs(space: "MemorySpace", answered: set[str], pending: Sequence[Any] = ()) -> list[NamePair]:
+    """Names a letter or so apart, then the memory model's matches waiting for an answer: each pair once."""
+    pairs = similar_names(space.entities, set(space.person_ids.values()), answered)
+    keys = {pair.key for pair in pairs}
+    for pair in language_pairs(space, pending, answered):
+        if pair.key not in keys:
+            keys.add(pair.key)
+            pairs.append(pair)
+    return pairs[:MAX_PAIRS]
+
+
+def language_pairs(space: "MemorySpace", pending: Sequence[Any], answered: set[str]) -> list[NamePair]:
+    """The memory model's matches (NAME_MATCHES) whose two subjects are both still there, not yet answered."""
+    by_id = {entity.id: entity for entity in space.entities}
+    linked = set(space.person_ids.values())
+    pairs: list[NamePair] = []
+    for item in pending:
+        if not isinstance(item, Mapping):
+            continue
+        first, second = by_id.get(item.get("candidate")), by_id.get(item.get("member"))
+        if first is None or second is None or first.id == second.id or first.kind != second.kind:
+            continue
+        if first.id in linked and second.id in linked:
+            continue  # two Home Assistant persons are two people
+        linked_one = second if second.id in linked else first if first.id in linked else None
+        pair = NamePair(first, second, linked_one, str(item.get("why") or ""))
+        if pair.key not in answered:
+            pairs.append(pair)
+    return pairs
+
+
+def name_candidates(space: "MemorySpace", checked: set[int]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(members, candidates) for /memory/names: Home Assistant persons and subjects checked before, then the people
+    and pets memory has that the memory model hasn't seen yet (at most MAX_NAME_CANDIDATES a night)."""
+    linked = set(space.person_ids.values())
+    members: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    for entity in space.entities:
+        if entity.kind not in _KINDS:
+            continue
+        item = {"id": entity.id, "name": entity.name, "kind": entity.kind, "aliases": list(entity.aliases)[:5]}
+        if entity.id in linked or entity.id in checked:
+            members.append(item)
+        elif len(candidates) < MAX_NAME_CANDIDATES:
+            candidates.append(item)
+    return members[:MAX_NAME_MEMBERS], candidates
+
+
+def _exact_matches(members: Sequence[Mapping[str, Any]], candidates: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """A candidate named exactly like a member's other name (an alias typed in Home Assistant): asked, never sent."""
+    pairs: list[dict[str, Any]] = []
+    for candidate in candidates:
+        name = str(candidate["name"]).casefold()
+        for member in members:
+            if member["kind"] == candidate["kind"] and name in (str(alias).casefold() for alias in member["aliases"]):
+                pairs.append({"candidate": candidate["id"], "member": member["id"], "why": f"another name of {member['name']}"})
+                break
+    return pairs
+
+
+async def async_find_name_matches(runtime: "MemoryRuntime") -> int:
+    """After a nightly run: names memory picked up that may be a household member's in another language, or a
+    nickname. Each subject is checked once; the pairs wait in NAME_MATCHES for the household. Returns how many new.
+
+    A cloud error (an AuriService without /memory/names answers 404) checks nothing tonight: tomorrow tries again.
+    """
+    space = runtime.owner
+    store = space.store
+    if store is None or not runtime.enabled:
+        return 0
+    checked = set(await runtime.hass.async_add_executor_job(store.get_meta, CHECKED_NAMES) or [])
+    members, candidates = name_candidates(space, checked)
+    if not candidates:
+        return 0
+    found = _exact_matches(members, candidates)
+    asked = [candidate for candidate in candidates if candidate["id"] not in {pair["candidate"] for pair in found}]
+    if asked:
+        try:
+            response = await space.api.names(scope=space.mode, members=members, candidates=asked)
+        except MemoryApiError as err:
+            _LOGGER.info("Checking new names for other languages skipped: %s", err)
+            return 0
+        known = {item["id"] for item in members} | {item["id"] for item in candidates}
+        asked_ids = {item["id"] for item in asked}
+        for item in response.get("names") or []:
+            try:
+                candidate, member = int(item["candidate"]), int(item["member"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if candidate in asked_ids and member in known and candidate != member:
+                found.append({"candidate": candidate, "member": member, "why": str(item.get("why") or "")[:80]})
+
+    def save() -> int:
+        with store.engine.begin() as conn:
+            pending = [item for item in store.get_meta(NAME_MATCHES) or [] if isinstance(item, dict)]
+            keys = {tuple(sorted((item.get("candidate"), item.get("member")))) for item in pending}
+            added = 0
+            for pair in found:
+                key = tuple(sorted((pair["candidate"], pair["member"])))
+                if key not in keys:
+                    keys.add(key)
+                    pending.append(pair)
+                    added += 1
+            store.set_meta(NAME_MATCHES, pending, conn)
+            store.set_meta(CHECKED_NAMES, sorted(checked | {item["id"] for item in candidates}), conn)
+        return added
+
+    return await runtime.hass.async_add_executor_job(save)
 
 
 async def async_apply_name_answers(runtime: "MemoryRuntime", pairs: Sequence[NamePair], user_input: Mapping[str, Any]) -> None:
     merges, different = name_answers(pairs, user_input)
     space = runtime.owner
-    if (merges or different) and space.store is not None:
-        await runtime.hass.async_add_executor_job(merge_blocking, space.store, merges, different)
+    store = space.store
+    if store is None:
+        return
+    answered = {pair.key for pair in pairs if str(user_input.get(pair.label) or UNSURE) != UNSURE}
+    names_of = {entity.id: (entity.name, entity.aliases) for entity in space.entities}
+
+    def apply() -> None:
+        if merges or different:
+            merge_blocking(store, merges, different)
+        if answered:
+            pending = [item for item in store.get_meta(NAME_MATCHES) or [] if isinstance(item, dict)]
+            kept = [item for item in pending
+                    if "-".join(str(n) for n in sorted((item.get("candidate"), item.get("member")))) not in answered]
+            if len(kept) != len(pending):
+                store.set_meta(NAME_MATCHES, kept)
+
+    if merges or answered:
+        await runtime.hass.async_add_executor_job(apply)
+    if merges:
+        await _async_write_ha_aliases(runtime, merges, names_of)
+    if merges or different:
         space.invalidate()
         await space.async_refresh_entities()
+
+
+async def _async_write_ha_aliases(
+    runtime: "MemoryRuntime", merges: Sequence[Merge], names_of: Mapping[int, tuple[str, tuple[str, ...]]]
+) -> None:
+    """A "same" with a Home Assistant person: the other names become the person's aliases there, where the household
+    sees them (Settings → the person → Voice assistants → Aliases); each one written is recorded (WRITTEN_ALIASES)."""
+    space = runtime.owner
+    store = space.store
+    person_of = {entity_pk: entity_id for entity_id, entity_pk in space.person_ids.items()}
+    registry = er.async_get(runtime.hass)
+    written: dict[str, list[str]] = {}
+    for merge in merges:
+        person = person_of.get(merge.keep_id)
+        entry = registry.async_get(person) if person else None
+        dropped = names_of.get(merge.drop_id)
+        if entry is None or dropped is None:
+            continue
+        kept_name = names_of.get(merge.keep_id, ("", ()))[0]
+        current = {alias.casefold() for alias in entry.aliases if isinstance(alias, str)}
+        new = [name for name in dict.fromkeys((dropped[0], *dropped[1]))
+               if name and name.casefold() != kept_name.casefold() and name.casefold() not in current]
+        if not new:
+            continue
+        # A list since Home Assistant 2026.x, in the household's order, with a marker (er.COMPUTED_NAME) where the
+        # person's own name goes: kept as it is, the new names after it.
+        registry.async_update_entity(person, aliases=[*entry.aliases, *new])
+        written.setdefault(person, []).extend(new)
+    if written and store is not None:
+        def record() -> None:
+            known = store.get_meta(WRITTEN_ALIASES)
+            known = dict(known) if isinstance(known, dict) else {}
+            for person, names in written.items():
+                known[person] = sorted({*(known.get(person) or []), *names})
+            store.set_meta(WRITTEN_ALIASES, known)
+
+        await runtime.hass.async_add_executor_job(record)
 
 
 def _issue_id(entry_id: str) -> str:

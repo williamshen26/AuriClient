@@ -73,7 +73,10 @@ async def async_register_frontend_resources(hass: HomeAssistant) -> None:
         url = f"/{DOMAIN}/{name}?{urlencode(query)}"
         add_extra_js_url(hass, url)
         if name == _CHAT_FILE:
-            # The same URL as on every page, so the browser loads the file once.
+            # The same URL as on every page, so the browser loads the file once. The page keeps clear of the status
+            # bar, the home indicator and the notch itself (handle_safe_area): otherwise Home Assistant (2026.8 and
+            # later) pads around it as well, and in the iPhone app's portrait view it ended up 96 points taller than
+            # the screen, its header or message box off the screen (2026-12-05).
             async_register_built_in_panel(
                 hass,
                 component_name="custom",
@@ -81,6 +84,6 @@ async def async_register_frontend_resources(hass: HomeAssistant) -> None:
                 sidebar_icon="mdi:chat-processing-outline",
                 frontend_url_path=CHAT_PANEL,
                 config={"_panel_custom": {"name": "auri-chat-panel", "module_url": url, "embed_iframe": False,
-                                          "trust_external": False}},
+                                          "trust_external": False, "handle_safe_area": True}},
                 require_admin=False,
             )

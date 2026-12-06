@@ -844,7 +844,8 @@ if (!customElements.get("auri-sticky-note-card")) {
 // Videos in Home Assistant's chat (the Assist dialog, or anywhere else HA draws Auri's markdown). HA's markdown
 // drops iframes, so a reply's video (pictures.py `video_block`) arrives as YouTube's thumbnail linking to the
 // video. Tapping the thumbnail plays the video in its place with the notes' player (auriPlayer); the YouTube link
-// under it still opens YouTube.
+// under it still opens YouTube. Hey Auri's own chat page draws its replies itself and puts the player straight in
+// (auri-chat.js auriChatVideo), so this is for Home Assistant's chat.
 // - Nothing here depends on how the chat is laid out: one listener on the page sees every tap, and acts only on our
 //   exact thumbnail link (the same video id in both addresses) inside HA's markdown (ha-markdown-element).
 // - Any other tap, a tap with a modifier key, or a failure before the player is in: the tap goes on to the link,

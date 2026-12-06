@@ -26,7 +26,7 @@ from homeassistant.components import conversation  # noqa: E402
 from homeassistant.core import Context, HomeAssistant  # noqa: E402
 from homeassistant.data_entry_flow import FlowResultType  # noqa: E402
 from homeassistant.exceptions import HomeAssistantError  # noqa: E402
-from homeassistant.helpers import issue_registry as ir  # noqa: E402
+from homeassistant.helpers import entity_registry as er, issue_registry as ir  # noqa: E402
 from homeassistant.setup import async_setup_component  # noqa: E402
 from homeassistant.util import dt as dt_util  # noqa: E402
 
@@ -410,6 +410,16 @@ async def test_a_repairs_notice_asks_about_names_spelled_two_ways(hass: HomeAssi
     pets = [(entity.name, entity.aliases) for entity in runtime.owner.entities if entity.kind == "pet"]
     assert pets == [("Cleo", ()), ("Clio", ()), ("Zoey", ("Zoe",))]
     assert [m["name"] for m in runtime.owner.household_roster() if m["kind"] == "pet"] == ["Cleo", "Clio", "Zoey"]
+    # Each comes with its other names: a pet's other spelling, a person's aliases in Home Assistant ("威尔" for Will).
+    will_state = hass.states.get("person.will")
+    hass.states.async_remove("person.will")
+    registry = er.async_get(hass)
+    registry.async_get_or_create("person", "person", "will", suggested_object_id="will")
+    registry.async_update_entity("person.will", aliases=[er.COMPUTED_NAME, "威尔"])
+    hass.states.async_set("person.will", will_state.state, will_state.attributes)
+    roster = runtime.owner.household_roster()
+    assert {"name": "Zoey", "kind": "pet", "aliases": ["Zoe"]} in roster
+    assert {"name": "Will", "kind": "person", "aliases": ["威尔"]} in roster
     # A question that says Zoe finds what's known about Zoey, the age said as Zoe included.
     assert match_subjects("How old is Zoe?", runtime.owner.entities) == [zoey]
     [age] = _db(runtime, "SELECT e.to_entity FROM auri_memory.mem_edges e JOIN auri_memory.mem_memories m "
@@ -430,6 +440,93 @@ async def test_a_repairs_notice_asks_about_names_spelled_two_ways(hass: HomeAssi
     runtime.state = MemoryState.ENABLED
 
 
+async def test_a_name_in_another_language_is_asked_about_and_becomes_an_alias_in_home_assistant(
+    hass: HomeAssistant, memory_setup, hass_client
+) -> None:
+    _agent, runtime, client, _will = memory_setup
+    store = runtime.store
+    # Will is in the entity registry, as a person set up in Home Assistant's settings is.
+    will_state = hass.states.get("person.will")
+    hass.states.async_remove("person.will")
+    registry = er.async_get(hass)
+    registry.async_get_or_create("person", "person", "will", suggested_object_id="will")
+    hass.states.async_set("person.will", will_state.state, will_state.attributes)
+
+    def seed() -> int:
+        # Someone said Will's name in Chinese, and memory took 威尔 for someone else.
+        [wei_er] = store.resolve_entities([("威尔", "person")])
+        store.insert_memory(
+            NewMemory(kind="fact", content="威尔 plays tennis on Saturdays.", source="chat", about_entity_ids=[wei_er])
+        )
+        return wei_er
+
+    wei_er = await hass.async_add_executor_job(seed)
+    await runtime.owner.async_refresh_entities()
+    entry = runtime.entry
+    hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})[DATA_MEMORY] = runtime
+    will_pk = runtime.owner.person_ids["person.will"]
+    issue_id = f"similar_names_{entry.entry_id}"
+    issues = ir.async_get(hass)
+
+    # After a nightly run the memory model is asked about the name it hasn't seen, with the household beside it.
+    client.names_answer = {"names": [{"candidate": wei_er, "member": will_pk, "why": "威尔 is Will in Chinese"}]}
+    assert await names.async_find_name_matches(runtime) == 1
+    [asked] = client.names_asked
+    assert asked["scope"] == "owner"
+    assert asked["candidates"] == [{"id": wei_er, "name": "威尔", "kind": "person", "aliases": []}]
+    assert {member["name"] for member in asked["members"]} == {"Will", "Mia"}
+    # Each name is checked once: the next night asks nothing.
+    assert await names.async_find_name_matches(runtime) == 0
+    assert len(client.names_asked) == 1
+    await names.async_update_names_issue(hass, entry, runtime)
+    assert issues.async_get_issue(DOMAIN, issue_id).translation_placeholders == {"names": "威尔 and Will"}
+
+    # The household says they're one: Will, as Home Assistant has him.
+    assert await async_setup_component(hass, "repairs", {})
+    hass.config.components.add(DOMAIN)
+    http = await hass_client()
+    response = await http.post("/api/repairs/issues/fix", json={"handler": DOMAIN, "issue_id": issue_id})
+    flow = await response.json()
+    assert flow["description_placeholders"] == {"names": "威尔 and Will"}
+    [field] = flow["data_schema"]
+    assert field["name"] == "威尔 and Will" and field["default"] == "unsure"
+    assert [option["value"] for option in field["selector"]["select"]["options"]] == [
+        f"same:{will_pk}", "different", "unsure",
+    ]
+    response = await http.post(f"/api/repairs/issues/fix/{flow['flow_id']}", json={"威尔 and Will": f"same:{will_pk}"})
+    assert (await response.json())["type"] == "create_entry"
+    assert issues.async_get_issue(DOMAIN, issue_id) is None
+
+    # 威尔 is now Will's alias in Home Assistant (Settings → the person → Voice assistants → Aliases), and memory's.
+    # Home Assistant keeps a marker for the person's own name first; the new name goes after it.
+    assert registry.async_get("person.will").aliases == [er.COMPUTED_NAME, "威尔"]
+    assert await hass.async_add_executor_job(store.get_meta, names.WRITTEN_ALIASES) == {"person.will": ["威尔"]}
+    assert await hass.async_add_executor_job(store.get_meta, names.NAME_MATCHES) == []
+    [tennis] = _db(runtime, "SELECT e.to_entity FROM auri_memory.mem_edges e JOIN auri_memory.mem_memories m "
+                            "ON m.id = e.from_memory WHERE m.content = '威尔 plays tennis on Saturdays.'")
+    assert tennis["to_entity"] == will_pk and wei_er not in {entity.id for entity in runtime.owner.entities}
+    assert {"name": "Will", "kind": "person", "aliases": ["威尔"]} in runtime.owner.household_roster()
+    assert match_subjects("威尔周六做什么？", runtime.owner.entities) == [will_pk]
+
+    # Removed in Home Assistant: speech-to-text and Auri's household line stop using it, and nothing asks again;
+    # what was said under it stays Will's.
+    registry.async_update_entity("person.will", aliases=[er.COMPUTED_NAME])
+    await hass.async_block_till_done()
+    assert {"name": "Will", "kind": "person"} in runtime.owner.household_roster()
+    assert match_subjects("威尔周六做什么？", runtime.owner.entities) == [will_pk]
+    await runtime.async_run_nightly()
+    assert issues.async_get_issue(DOMAIN, issue_id) is None
+    assert len(client.names_asked) == 1
+
+    # An alias the household types in Home Assistant finds Will for memory as soon as it's saved there.
+    registry.async_update_entity("person.will", aliases=[er.COMPUTED_NAME, "Billy"])
+    await hass.async_block_till_done()
+    assert match_subjects("Is Billy playing tennis?", runtime.owner.entities) == [will_pk]
+    [subject] = await runtime.owner.async_resolve_subjects(["Billy"], default_kind="person")
+    assert subject.id == will_pk
+    assert {"name": "Will", "kind": "person", "aliases": ["Billy"]} in runtime.owner.household_roster()
+
+
 # ── agent turns ─────────────────────────────────────────────────────────────
 
 
@@ -441,6 +538,9 @@ class FakeClient:
         self.payloads: list[dict[str, Any]] = []
         # /memory/exam: its answer, or the HTTP status it fails with.
         self.exam_answer: dict[str, Any] | int = {"allowed": True}
+        # /memory/names: what the memory model finds (nothing, unless a test says), and what it was asked.
+        self.names_answer: dict[str, Any] = {"names": []}
+        self.names_asked: list[dict[str, Any]] = []
 
     async def send_user_turn(self, payload: dict[str, Any]) -> SaaSTurnResponse:
         self.payloads.append(payload)
@@ -456,6 +556,9 @@ class FakeClient:
                 body = {"error": "exam_disabled", "message": "The memory exam isn't enabled for this account."}
                 raise SaaSRequestError("Request failed", status_code=self.exam_answer, response_body=json.dumps(body))
             return self.exam_answer
+        if path == "/memory/names":
+            self.names_asked.append(payload)
+            return self.names_answer
         assert path == "/memory/embed"
         return {"model": "fake-embed", "dimensions": 768, "embeddings": [fake_vector(t) for t in payload["texts"]]}
 
@@ -1461,8 +1564,10 @@ async def test_an_exam_can_bring_its_own_memories(hass: HomeAssistant, memory_se
 
     asked = client.payloads[0]["context"]["memory"]
     assert "Thursday" in asked["notes"] and "Tuesday" not in asked["notes"]
+    # Pip comes with its other spelling (the exam says Pip and Pipp are the same pet), as Auri and speech-to-text read it.
     assert asked["household"] == [
-        {"name": "Ana", "kind": "person"}, {"name": "Mia", "kind": "person"}, {"name": "Pip", "kind": "pet"}
+        {"name": "Ana", "kind": "person"}, {"name": "Mia", "kind": "person"},
+        {"name": "Pip", "kind": "pet", "aliases": ["Pipp"]},
     ]
     assert "Tuesday" in normal["notes"] and "Thursday" not in normal["notes"]
     assert {"name": "Will", "kind": "person"} in normal["household"]

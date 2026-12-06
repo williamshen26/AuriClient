@@ -12,13 +12,14 @@ is that guest without asking.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 import logging
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from ..bookings.guest_name import guest_name
@@ -78,6 +79,21 @@ _HOUSEHOLD_WORDS = frozenset(
 )
 
 
+MAX_MEMBER_ALIASES = 5
+
+
+def _member(name: str, kind: str, aliases: Any) -> dict[str, Any]:
+    """One roster entry: its name, kind and, when it has any, up to MAX_MEMBER_ALIASES other names (each once)."""
+    member: dict[str, Any] = {"name": name, "kind": kind}
+    others: list[str] = []
+    for alias in aliases or ():
+        alias = " ".join(str(alias or "").split())
+        if alias and alias.casefold() != name.casefold() and alias.casefold() not in (o.casefold() for o in others):
+            others.append(alias)
+    if others:
+        member["aliases"] = others[:MAX_MEMBER_ALIASES]
+    return member
+
 @dataclass(slots=True)
 class Subject:
     """A resolved subject a memory is about."""
@@ -113,6 +129,13 @@ class MemorySpace:
         self.recall_trace = RecallTrace()
         self._spool_key = spool_key
         self._entities: list[SubjectEntity] = []
+        # The subjects as the database has them; _entities adds each Home Assistant person's aliases there
+        # (_with_ha_aliases), refreshed when a person's aliases change in Home Assistant.
+        self._db_entities: list[SubjectEntity] = []
+        self._registry_unsub: Any = None
+        # Other names memory wrote to Home Assistant persons ({entity_id: [names]}, names.WRITTEN_ALIASES): one the
+        # household removed there is no longer offered to speech-to-text or Auri.
+        self._written_aliases: dict[str, list[str]] = {}
         self._person_ids: dict[str, int] = {}
         self._household_id: int | None = None
         self._persons_synced_at = 0.0
@@ -168,14 +191,17 @@ class MemorySpace:
         """Start using a store (in the executor: makes sure the household entity exists)."""
         self._household_id = store.ensure_household()
         self.store = store
-        self._entities, self._person_ids, self._persons_synced_at = [], {}, 0.0
+        self._entities, self._db_entities, self._person_ids, self._persons_synced_at = [], [], {}, 0.0
         self._mishearings = self._load_mishearings_blocking(store)
         self.invalidate()
 
     def detach(self) -> None:
         self.store = None
         self._household_id = None
-        self._entities, self._person_ids = [], {}
+        self._entities, self._db_entities, self._person_ids = [], [], {}
+        if self._registry_unsub is not None:
+            self._registry_unsub()
+            self._registry_unsub = None
         self._mishearings = []
         self.clear_conversations()
         self.invalidate()
@@ -232,9 +258,60 @@ class MemorySpace:
             if sync_persons and not self.is_guest:
                 self._person_ids = await self.hass.async_add_executor_job(store.sync_persons, persons)
                 self._persons_synced_at = monotonic()
-            self._entities = await self.hass.async_add_executor_job(store.list_entities)
+            self._db_entities = await self.hass.async_add_executor_job(store.list_entities)
+            if not self.is_guest:
+                from .names import WRITTEN_ALIASES  # noqa: PLC0415 (names imports this module)
+
+                written = await self.hass.async_add_executor_job(store.get_meta, WRITTEN_ALIASES)
+                self._written_aliases = dict(written) if isinstance(written, dict) else {}
+            self._entities = self._with_ha_aliases(self._db_entities)
+            if self._registry_unsub is None and not self.is_guest:
+                self._registry_unsub = self.hass.bus.async_listen(
+                    er.EVENT_ENTITY_REGISTRY_UPDATED, self._async_registry_updated
+                )
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Couldn't refresh memory entities: %s", err)
+
+    def _with_ha_aliases(self, entities: list[SubjectEntity]) -> list[SubjectEntity]:
+        """The subjects, each Home Assistant person's with its aliases there (莉莉安 for Lillian) as other names.
+
+        So a name typed in Home Assistant finds the person for memory as their other spellings do: saving
+        ("remember 莉莉安 has piano on Tuesday" is about Lillian), recall, and the name checks (names.py).
+        """
+        if self.is_guest or not self._person_ids:
+            return list(entities)
+        registry = er.async_get(self.hass)
+        person_of = {entity_pk: entity_id for entity_id, entity_pk in self._person_ids.items()}
+        result: list[SubjectEntity] = []
+        for entity in entities:
+            person = person_of.get(entity.id)
+            entry = registry.async_get(person) if person else None
+            if entry is not None and entry.aliases:
+                known = {entity.name.casefold(), *(alias.casefold() for alias in entity.aliases)}
+                added: list[str] = []
+                for alias in entry.aliases:
+                    if isinstance(alias, str) and alias.strip() and alias.casefold() not in known:
+                        known.add(alias.casefold())
+                        added.append(alias.strip())
+                if added:
+                    entity = replace(entity, aliases=(*entity.aliases, *added))
+            result.append(entity)
+        return result
+
+    @callback
+    def _async_registry_updated(self, event: Any) -> None:
+        """A person's aliases changed in Home Assistant: memory sees them now, not at its next refresh."""
+        if str(event.data.get("entity_id") or "").startswith("person.") and self.store is not None:
+            self._entities = self._with_ha_aliases(self._db_entities)
+
+    def ha_alias_removed(self, person_entity_id: str, alias: str) -> bool:
+        """Whether memory wrote this other name to the person in Home Assistant and the household removed it there."""
+        written = {name.casefold() for name in self._written_aliases.get(person_entity_id) or []}
+        if alias.casefold() not in written:
+            return False
+        entry = er.async_get(self.hass).async_get(person_entity_id)
+        current = {name.casefold() for name in (entry.aliases if entry is not None else ()) if isinstance(name, str)}
+        return alias.casefold() not in current
 
     @property
     def persons_synced_at(self) -> float:
@@ -281,9 +358,32 @@ class MemorySpace:
         names.extend(f"{entity.name} (pet)" for entity in self._entities if entity.kind == "pet")
         return names
 
-    def household_roster(self) -> list[dict[str, str]]:
-        roster = [{"name": name, "kind": "person"} for name in self._roster_people()]
-        roster.extend({"name": entity.name, "kind": "pet"} for entity in self._entities if entity.kind == "pet")
+    def household_roster(self) -> list[dict[str, Any]]:
+        """The household's people then pets (the guests' party for guests), each with its other names, if any.
+
+        A person's other names are their Home Assistant person's aliases (where a household writes "莉莉安" for
+        Lillian) and memory's other spellings; a pet's are memory's. They reach Auri with the names, and speech-to-text
+        gets them as words to expect (speech_to_text/keywords.py): without the Chinese spelling it writes a name said
+        in Chinese with whichever characters it guesses (AuriServiceTest/stt_check/alias_check.py, 2026-12-05).
+        """
+        roster: list[dict[str, Any]] = []
+        if self.is_guest:
+            for name in self._roster_people():
+                entity = next(
+                    (e for e in self._entities if e.kind == "person" and e.name.casefold() == name.casefold()), None
+                )
+                roster.append(_member(name, "person", entity.aliases if entity is not None else ()))
+        else:
+            registry = er.async_get(self.hass)
+            by_id = {entity.id: entity for entity in self._db_entities}
+            for person in self.people():
+                entry = registry.async_get(person["entity_id"])
+                ha_aliases = [alias for alias in (entry.aliases if entry is not None else ()) if isinstance(alias, str)]
+                entity = by_id.get(self._person_ids.get(person["entity_id"], -1))
+                own = [alias for alias in (entity.aliases if entity else ())
+                       if not self.ha_alias_removed(person["entity_id"], alias)]
+                roster.append(_member(person["name"], "person", [*ha_aliases, *own]))
+        roster.extend(_member(entity.name, "pet", entity.aliases) for entity in self._entities if entity.kind == "pet")
         return roster[:25]
 
     def _person_subject(self, name: str | None, person_entity_id: str | None) -> Subject | None:

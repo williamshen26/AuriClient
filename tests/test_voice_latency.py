@@ -190,6 +190,7 @@ class FakeGateway:
         self.error = error
         self.close_code = close_code  # refuse the connection with this code instead
         self.words_sent = asyncio.Event()
+        self.session_updates: list[dict[str, Any]] = []  # the hub's session.update messages, as sent
 
     async def handle(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
@@ -206,6 +207,8 @@ class FakeGateway:
                     self.words_sent.set()
                 elif message.type == aiohttp.WSMsgType.TEXT and json.loads(message.data).get("type") == "audio.end":
                     tail = asyncio.create_task(self._after_speech(ws))
+                elif message.type == aiohttp.WSMsgType.TEXT and json.loads(message.data).get("type") == "session.update":
+                    self.session_updates.append(json.loads(message.data))
         finally:
             if tail is not None:
                 tail.cancel()
@@ -250,7 +253,8 @@ async def _speech(gateway: FakeGateway, *, chunks: int = 20):
             await asyncio.sleep(0.05)  # for the words to reach the hub
 
 
-async def _listen(hass: HomeAssistant, aiohttp_client, gateway: FakeGateway, heard: list[str] | None = None):
+async def _listen(hass: HomeAssistant, aiohttp_client, gateway: FakeGateway, heard: list[str] | None = None,
+                  keywords: list[str] | None = None):
     app = web.Application()
     app.router.add_get("/ws/realtime", gateway.handle)
     server = await aiohttp_client(app)
@@ -260,7 +264,31 @@ async def _listen(hass: HomeAssistant, aiohttp_client, gateway: FakeGateway, hea
         stream=_speech(gateway),
         client_session_id="test",
         on_words=None if heard is None else heard.append,
+        keywords=keywords,
     )
+
+
+@pytest.mark.usefixtures("socket_enabled")  # a local gateway on 127.0.0.1
+async def test_the_session_tells_speech_to_text_the_homes_words(hass: HomeAssistant, aiohttp_client) -> None:
+    # speech_to_text/keywords.py: the gateway passes audio.input.transcription on to OpenAI, keywords and all.
+    gateway = FakeGateway(during=("Tell",), completed="Tell Siobhan dinner is ready.")
+
+    result = await _listen(hass, aiohttp_client, gateway, keywords=["Siobhan", "Auri"])
+
+    assert result.transcript == "Tell Siobhan dinner is ready."
+    [update] = gateway.session_updates
+    assert update["session"]["language"] == "en"
+    assert update["session"]["audio"]["input"]["transcription"]["keywords"] == ["Siobhan", "Auri"]
+
+
+@pytest.mark.usefixtures("socket_enabled")
+async def test_without_words_the_session_is_as_before(hass: HomeAssistant, aiohttp_client) -> None:
+    gateway = FakeGateway(during=("Stop",), completed="Stop.")
+
+    await _listen(hass, aiohttp_client, gateway, keywords=[])
+
+    [update] = gateway.session_updates
+    assert "audio" not in update["session"]
 
 
 @pytest.mark.usefixtures("socket_enabled")  # a local gateway on 127.0.0.1

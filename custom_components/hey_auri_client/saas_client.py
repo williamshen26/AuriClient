@@ -1,7 +1,7 @@
 """SaaS client transport and realtime STT helpers."""
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, AsyncIterable, Callable
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
 import asyncio
 import audioop
 import contextlib
@@ -487,8 +487,12 @@ class SaaSClient:
         stream: AsyncIterable[bytes],
         client_session_id: str | None = None,
         on_words: Callable[[str], None] | None = None,
+        keywords: Sequence[str] | None = None,
     ) -> SaaSRealtimeSTTResult:
         """Stream STT audio to realtime gateway and return transcript + buffered audio.
+
+        ``keywords`` are the words speech-to-text is told to expect (speech_to_text/keywords.py): the gateway passes
+        them on to OpenAI as audio.input.transcription.keywords.
 
         ``on_words`` is called when the audio has ended, with the words streamed so far (maybe
         none), then with all of them each time more arrive, until the transcript is final. Work
@@ -577,16 +581,14 @@ class SaaSClient:
                     session.ws_connect(endpoint, headers=ws_auth_headers, heartbeat=20) as ws,
                     _GatewayEvents(ws, transcript_chunks) as events,
                 ):
-                    await ws.send_json(
-                        {
-                            "type": "session.update",
-                            "session": {
-                                "language": language,
-                                "input_audio_format": "pcm16",
-                                "client_session_id": client_session_id,
-                            },
-                        }
-                    )
+                    session_update: dict[str, Any] = {
+                        "language": language,
+                        "input_audio_format": "pcm16",
+                        "client_session_id": client_session_id,
+                    }
+                    if keywords:
+                        session_update["audio"] = {"input": {"transcription": {"keywords": list(keywords)}}}
+                    await ws.send_json({"type": "session.update", "session": session_update})
 
                     while True:
                         chunk = await audio_queue.get()
