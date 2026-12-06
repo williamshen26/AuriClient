@@ -45,7 +45,9 @@ from .local_tool_executor import MEMORY_TOOL_NAMES, LocalToolExecutor
 from .skill_guess import SkillGuesses
 from ..memory.identity import Speaker, TurnMeta, async_resolve_speaker
 from ..metric_service import RequestLatencyMetricService
+from ..pictures import shows_in_chat
 from ..saas_client import SaaSClient, SaaSTurnResponse
+from ..stickers import SALUTE, quick_salute, sticker_markdown
 
 if TYPE_CHECKING:
     from ..memory.runtime import MemoryRuntime
@@ -135,6 +137,17 @@ def _with_pictures(reply: str, turn: TurnMeta) -> str:
     if not turn.pictures:
         return reply
     return "\n\n".join([reply.rstrip(), *turn.pictures]).strip()
+
+
+def _on_screen(hass: HomeAssistant, reply: str, turn: TurnMeta, sticker: str | None) -> str:
+    """The reply as the screen shows it: its sticker above it (stickers.py), the turn's pictures under it.
+
+    A reply with a picture or a video has no sticker: one picture is enough (the model put the salute on most of them,
+    prompt_bench S-stickers-2, 2026-12-06).
+    """
+    shown = _with_pictures(reply, turn)
+    line = None if turn.pictures else sticker_markdown(hass, sticker)
+    return f"{line}\n\n{shown}".strip() if line else shown
 
 
 def _is_fast_path_eligible(
@@ -361,6 +374,11 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
             user_id=user_input.context.user_id,
             language=user_input.language,
         )
+        # A reply shown on a screen that draws pictures may have a sticker above it (stickers.py). Only then is the
+        # model told about stickers: a satellite's prompt stays as it was.
+        on_screen = shows_in_chat(self.hass, turn)
+        if on_screen:
+            context["stickers"] = True
         # The skill guess started as speech ended: waited for alongside memory's recall (voice turns only).
         hints = asyncio.ensure_future(self.skill_guesses.async_hints(user_input.text))
         if self.memory is not None:
@@ -431,8 +449,10 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
                         response_language, FAST_PATH_ACK_PHRASES["en"]
                     )
                     intent_response = intent.IntentResponse(language=response_language)
-                    # A picture found in an earlier round of this turn still shows under the reply.
-                    intent_response.async_set_speech(_with_pictures(ack_phrase, turn))
+                    # A picture found in an earlier round of this turn still shows under the reply. On a screen, now
+                    # and then the salute above it: this "OK" never goes back to the model (stickers.py).
+                    salute = SALUTE if on_screen and quick_salute() else None
+                    intent_response.async_set_speech(_on_screen(self.hass, ack_phrase, turn, salute))
                     # Device commands as before; a list or note action is classified as it is
                     # without the fast path (the nightly job drops short device commands).
                     device_only = all(name in _DEVICE_TOOL_NAMES for name in tool_names)
@@ -491,8 +511,10 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
             return self._silent_result(conversation_id)
 
         intent_response = intent.IntentResponse(language=get_response_language(self.hass))
-        # The picture lines go to the screen only: memory, the event and follow-ups keep Auri's words.
-        intent_response.async_set_speech(_with_pictures(response.content or "", turn))
+        # The sticker and picture lines go to the screen only: memory, the event and follow-ups keep Auri's words.
+        intent_response.async_set_speech(
+            _on_screen(self.hass, response.content or "", turn, response.sticker if on_screen else None)
+        )
         # Without a message from Hey Auri it passed on: that isn't about the household.
         self._log_turn(user_input, turn, reply=_without_announcement(response), tool_names=tool_names)
         # This reply was to ask the guests their name: that's once for the stay.

@@ -155,6 +155,12 @@ const AURI_CHAT_STYLE = `
   .msg ha-markdown {
     display: block;
   }
+  .msg .sticker {
+    display: block;
+    width: 96px;
+    height: 96px;
+    margin: -4px 0 2px -6px;
+  }
   .msg .video {
     width: 480px;
     max-width: 100%;
@@ -406,6 +412,29 @@ function auriChatMarkdown(content) {
 const AURI_CHAT_VIDEO_BLOCK =
   /\[!\[([^\]\n]*)\]\(https:\/\/i\.ytimg\.com\/vi\/([A-Za-z0-9_-]{11})\/hqdefault\.jpg\)\]\(https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})\)(?:\n(<small>[^\n]*<\/small>))?/g;
 
+// stickers.py: a reply's sticker comes as its first line, a markdown picture of one of the client's own stickers.
+const AURI_CHAT_STICKER =
+  /^!\[([a-z_]{1,40})\]\((\/hey_auri_client\/stickers\/[a-z_]{1,40}\.svg(?:\?v=[0-9a-f]{1,32})?)\)[ \t]*(?:\n+|$)/;
+
+// A reply's sticker, drawn above its words, and the rest of the reply: { sticker: { name, src } or null, rest }.
+function auriChatSticker(text) {
+  const match = String(text || "").match(AURI_CHAT_STICKER);
+  if (!match) {
+    return { sticker: null, rest: text };
+  }
+  return { sticker: { name: match[1], src: match[2] }, rest: text.slice(match[0].length) };
+}
+
+function auriChatStickerImage({ name, src }) {
+  const image = document.createElement("img");
+  image.className = "sticker";
+  image.width = 96;
+  image.height = 96;
+  image.alt = name.replace(/_/g, " ");
+  image.src = src;
+  return image;
+}
+
 // A reply as its markdown and its videos, in order: [{ markdown }, { video: { id, title, credit } }, ...].
 function auriChatReplyParts(text) {
   const parts = [];
@@ -651,12 +680,25 @@ class AuriChat extends HTMLElement {
     this._log.appendChild(this._logInner);
     // The chat stays at its newest message while anything in it grows: Auri's replies (Home Assistant draws its
     // markdown a moment later), photos as they load, the page coming into view. Scrolling up lets go of it; scrolling
-    // back to the bottom, or sending, holds it again.
+    // back to the bottom, or sending, holds it again. Only the person's own scrolling (wheel, touch, the scroll bar,
+    // keys) lets go: a scroll event arrives after the fact, when another reply may already have grown below, and
+    // judging by the distance alone then let go on its own (2026-12-06, the chat stopping short of a new reply).
     this._stick = true;
+    this._userScrollAt = 0;
+    const byPerson = () => {
+      this._userScrollAt = Date.now();
+    };
+    for (const type of ["wheel", "touchstart", "touchmove", "pointerdown", "keydown"]) {
+      this._log.addEventListener(type, byPerson, { passive: true });
+    }
     this._log.addEventListener(
       "scroll",
       () => {
-        this._stick = this._log.scrollHeight - this._log.scrollTop - this._log.clientHeight < 48;
+        if (this._log.scrollHeight - this._log.scrollTop - this._log.clientHeight < 48) {
+          this._stick = true;
+        } else if (Date.now() - this._userScrollAt < 1000) {
+          this._stick = false;
+        }
       },
       { passive: true }
     );
@@ -1430,20 +1472,30 @@ class AuriChat extends HTMLElement {
   _message(message) {
     const box = document.createElement("div");
     box.className = `msg ${message.who}${message.error ? " error" : ""}`;
-    if (message.who === "auri" && !message.error && !message.notice && customElements.get("ha-markdown")) {
-      for (const part of auriChatReplyParts(message.text)) {
-        if (part.video) {
-          box.append(...auriChatVideo(part.video));
-        } else if (part.markdown.trim()) {
-          box.appendChild(auriChatMarkdown(part.markdown));
-        }
+    let words = message.text;
+    if (message.who === "auri" && !message.error && !message.notice) {
+      // Auri's sticker above the reply, drawn here (as markdown it would be a plain picture, or text before
+      // ha-markdown loads).
+      const { sticker, rest } = auriChatSticker(words);
+      if (sticker) {
+        box.appendChild(auriChatStickerImage(sticker));
+        words = rest;
       }
-      return box;
+      if (customElements.get("ha-markdown")) {
+        for (const part of auriChatReplyParts(words)) {
+          if (part.video) {
+            box.append(...auriChatVideo(part.video));
+          } else if (part.markdown.trim()) {
+            box.appendChild(auriChatMarkdown(part.markdown));
+          }
+        }
+        return box;
+      }
     }
-    if (message.text) {
+    if (words) {
       const text = document.createElement("div");
       text.className = "text";
-      text.textContent = message.text;
+      text.textContent = words;
       box.appendChild(text);
     }
     if (message.photos?.length) {

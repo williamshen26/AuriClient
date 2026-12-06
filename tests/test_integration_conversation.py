@@ -28,6 +28,8 @@ from custom_components.hey_auri_client.const import (  # noqa: E402
     EVENT_AURI_WAKE_WORD,
     EVENT_CONVERSATION_FINISHED,
 )
+from custom_components.hey_auri_client import stickers  # noqa: E402
+from custom_components.hey_auri_client.conversation import agent_class  # noqa: E402
 from custom_components.hey_auri_client.conversation.agent_class import ThinOpenAIAgent  # noqa: E402
 from custom_components.hey_auri_client.conversation.helpers import build_context_snapshot  # noqa: E402
 from custom_components.hey_auri_client.exceptions import SaaSRequestError  # noqa: E402
@@ -414,3 +416,104 @@ async def test_the_households_memory_doesnt_keep_a_message_from_hey_auri(hass: H
 
     assert spoken(result) == "It's 12:45. By the way, maintenance tomorrow night."  # said in full
     assert [entry["reply"] for entry in memory.archived] == ["It's 12:45."]  # archived without it
+
+
+# ── Stickers (stickers.py, 2026-12-06) ──────────────────────────────────────
+
+
+async def _ask_on_screen(hass: HomeAssistant, agent: ThinOpenAIAgent, text: str) -> conversation.ConversationResult:
+    """Typed by someone signed in, with no device: Home Assistant's web Assist dialog or the Hey Auri chat."""
+    user = await hass.auth.async_create_user("Will", group_ids=["system-admin"])
+    return await agent.async_process(
+        conversation.ConversationInput(
+            text=text, context=Context(user_id=user.id), conversation_id="c1", device_id=None,
+            satellite_id=None, language="en", agent_id="hey_auri_client",
+        )
+    )
+
+
+def _with_sticker(content: str, sticker: str) -> SaaSTurnResponse:
+    return SaaSTurnResponse(response_type="final", conversation_id="c1", mode="owner", content=content, sticker=sticker)
+
+
+async def test_a_reply_on_a_screen_has_its_sticker_above_it(hass: HomeAssistant, agent: ThinOpenAIAgent) -> None:
+    await stickers.async_load(hass)
+    memory = _ArchivingMemory()
+    agent.memory = memory
+    joke = "Why did the tomato blush? It saw the salad dressing!"
+    agent.client = ScriptedClient(
+        SaaSTurnResponse(response_type="final", conversation_id="c1", mode="owner", memory_allowed=True,
+                         content=joke, sticker="laughing"),
+    )
+    finished = async_capture_events(hass, EVENT_CONVERSATION_FINISHED)
+
+    result = await _ask_on_screen(hass, agent, "Tell me a joke")
+    await hass.async_block_till_done()
+
+    assert agent.client.payloads[0]["context"]["stickers"] is True  # the model hears of stickers
+    assert spoken(result) == f"{stickers.sticker_markdown(hass, 'laughing')}\n\n{joke}"
+    assert finished[0].data["response"] == joke  # the event and memory keep Auri's words only
+    assert [entry["reply"] for entry in memory.archived] == [joke]
+
+
+async def test_a_satellite_never_hears_of_stickers_or_shows_one(hass: HomeAssistant, agent: ThinOpenAIAgent) -> None:
+    await stickers.async_load(hass)
+    agent.client = ScriptedClient(_with_sticker("Ha!", "laughing"))  # even if the backend sent one
+
+    result = await ask(agent, "Tell me a joke")
+
+    assert "stickers" not in agent.client.payloads[0]["context"]  # the prompt stays as it was
+    assert spoken(result) == "Ha!"
+
+
+async def test_a_sticker_this_client_hasnt_got_is_left_out(hass: HomeAssistant, agent: ThinOpenAIAgent) -> None:
+    await stickers.async_load(hass)
+    agent.client = ScriptedClient(_with_sticker("Thanks!", "heart"))
+
+    assert spoken(await _ask_on_screen(hass, agent, "You're the best")) == "Thanks!"
+
+
+TURN_ON_KITCHEN = {
+    "id": "t1", "type": "function",
+    "function": {"name": "turn_on_light", "arguments": json.dumps({"entity_id": "light.kitchen"})},
+}
+
+
+@pytest.mark.parametrize("lucky", [True, False])
+async def test_now_and_then_a_quick_ok_on_a_screen_comes_with_the_salute(
+    hass: HomeAssistant, agent: ThinOpenAIAgent, monkeypatch, lucky: bool
+) -> None:
+    """The quick "OK" never goes back to the model: the hub adds the salute, about one time in three."""
+    await stickers.async_load(hass)
+    monkeypatch.setattr(agent_class, "quick_salute", lambda: lucky)
+    hass.states.async_set("light.kitchen", "off")
+    calls = async_mock_service(hass, "light", "turn_on")
+    agent.client = ScriptedClient(
+        SaaSTurnResponse(response_type="tool_calls", conversation_id="c1", turn_id="r1", tool_calls=[TURN_ON_KITCHEN],
+                         mode="owner"),
+    )
+
+    result = await _ask_on_screen(hass, agent, "Turn on the kitchen light")
+    await hass.async_block_till_done()  # the fast path's results go out in the background
+
+    assert len(calls) == 1
+    salute = stickers.sticker_markdown(hass, "salute")
+    assert spoken(result) == (f"{salute}\n\nOK" if lucky else "OK")
+
+
+async def test_a_quick_ok_on_a_satellite_never_has_the_salute(
+    hass: HomeAssistant, agent: ThinOpenAIAgent, monkeypatch
+) -> None:
+    await stickers.async_load(hass)
+    monkeypatch.setattr(agent_class, "quick_salute", lambda: True)
+    hass.states.async_set("light.kitchen", "off")
+    async_mock_service(hass, "light", "turn_on")
+    agent.client = ScriptedClient(
+        SaaSTurnResponse(response_type="tool_calls", conversation_id="c1", turn_id="r1", tool_calls=[TURN_ON_KITCHEN],
+                         mode="owner"),
+    )
+
+    result = await ask(agent, "Turn on the kitchen light")
+    await hass.async_block_till_done()
+
+    assert spoken(result) == "OK"

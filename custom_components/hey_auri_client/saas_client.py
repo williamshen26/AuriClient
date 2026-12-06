@@ -47,6 +47,7 @@ from .const import (
 )
 from .exceptions import SaaSRequestError
 from .metric_service import RequestLatencyMetricService
+from .stickers import is_sticker_name
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -82,6 +83,8 @@ class SaaSTurnResponse:
     # The part of a final reply that passed on a message from Hey Auri (also in content), kept
     # out of the household's memory archive.
     announcement: str | None = None
+    # The sticker the model chose for a reply shown on a screen (stickers.py), never in content.
+    sticker: str | None = None
 
 
 @dataclass(slots=True)
@@ -958,6 +961,7 @@ def normalize_turn_response(response: dict[str, Any]) -> SaaSTurnResponse:
     listen = response.get("listen")
     fast_path = response.get("fast_path")
     announcement = response.get("announcement")
+    sticker = response.get("sticker")
     return SaaSTurnResponse(
         response_type=response_type,
         conversation_id=response["conversation_id"],
@@ -970,6 +974,7 @@ def normalize_turn_response(response: dict[str, Any]) -> SaaSTurnResponse:
         ignored=response.get("ignored") is True,
         fast_path=fast_path if isinstance(fast_path, bool) else None,
         announcement=announcement if isinstance(announcement, str) and announcement.strip() else None,
+        sticker=sticker if is_sticker_name(sticker) else None,
     )
 
 

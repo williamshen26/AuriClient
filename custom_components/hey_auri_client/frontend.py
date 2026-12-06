@@ -1,7 +1,8 @@
 """Serves this integration's bundled frontend files: the Home dashboard's strategies (dashboard/ in the repository,
-built into www/auri-dashboard.js), the session QR card, the sticky note card, the Hey Auri chat page and card, and
-the two community cards the dashboards build with (auto-entities and timer-bar-card; licences in
-www/THIRD_PARTY_LICENSES.md). The chat page is also a sidebar item ("Hey Auri") for every signed-in person."""
+built into www/auri-dashboard.js), the session QR card, the sticky note card, the Hey Auri chat page and card, the
+two community cards the dashboards build with (auto-entities and timer-bar-card; licences in
+www/THIRD_PARTY_LICENSES.md), and Auri's stickers (www/stickers, stickers.py). The chat page is also a sidebar item
+("Hey Auri") for every signed-in person."""
 from __future__ import annotations
 
 import hashlib
@@ -12,6 +13,7 @@ from homeassistant.components.frontend import add_extra_js_url, async_register_b
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import HomeAssistant
 
+from . import stickers
 from .const import DOMAIN
 
 _WWW_DIR = Path(__file__).parent / "www"
@@ -61,7 +63,10 @@ async def async_register_frontend_resources(hass: HomeAssistant) -> None:
             StaticPathConfig(f"/{DOMAIN}/{name}", str(_WWW_DIR / name), cache_headers=False)
             for name in (*_PAGE_FILES, *_DASHBOARD_CARDS, *_FONT_FILES)
         ]
+        # Auri's stickers, the folder as a whole: each reply names its sticker with the file's hash (stickers.py).
+        + [StaticPathConfig(stickers.STICKERS_URL, str(stickers.STICKERS_DIR), cache_headers=False)]
     )
+    await stickers.async_load(hass)
     card_versions = {
         name: await hass.async_add_executor_job(_asset_version, _WWW_DIR / name) for name in _DASHBOARD_CARDS
     }

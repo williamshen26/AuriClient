@@ -23,7 +23,8 @@ def test_every_file_in_www_is_served_and_every_served_file_is_there():
     assert served == {path.name for path in WWW.glob("*.js")}
     assert set(frontend._FONT_FILES) == {path.name for path in WWW.glob("*.woff2")}
     assert set(frontend._DASHBOARD_CARDS) == set(THIRD_PARTY)
-    assert not list(WWW.glob("*/")), "flat, like the client's own files"
+    # Flat, apart from the stickers, served as one folder (tests/test_stickers.py checks what's in it).
+    assert [path.name for path in WWW.glob("*/")] == ["stickers"]
 
 
 def test_the_community_cards_carry_their_notices_and_the_versions_listed():
@@ -143,6 +144,14 @@ def test_the_chat_keeps_the_persons_words_as_text_and_steps_aside_for_an_older_c
     assert "event.isComposing" in source  # Enter never sends a word still being composed (Chinese input)
 
 
+def test_the_chat_lets_go_of_the_newest_message_only_when_the_person_scrolls():
+    # A scroll event arrives after the fact, when another reply may have grown below: judged by the distance alone, the
+    # chat let go on its own and stopped short of new replies (2026-12-06). Checked in headless Chrome.
+    source = (WWW / "auri-chat.js").read_text(encoding="utf-8")
+    assert 'for (const type of ["wheel", "touchstart", "touchmove", "pointerdown", "keydown"])' in source
+    assert "} else if (Date.now() - this._userScrollAt < 1000) {\n          this._stick = false;" in source
+
+
 def test_the_chats_voice_works_as_home_assistants_own_chat():
     # Checked in headless Chrome with a fake microphone against a stand-in Home Assistant (2026-12-05): these guard
     # the parts Home Assistant's pipeline relies on.
@@ -166,7 +175,7 @@ async def test_every_file_is_served_and_only_the_page_files_load_on_every_page(m
     (paths,), _ = hass.http.async_register_static_paths.call_args
     assert {path.url_path for path in paths} == {
         f"/hey_auri_client/{name}" for name in (*frontend._PAGE_FILES, *frontend._DASHBOARD_CARDS, *frontend._FONT_FILES)
-    }
+    } | {"/hey_auri_client/stickers"}
     assert [urlsplit(url).path for url in added] == [f"/hey_auri_client/{name}" for name in frontend._PAGE_FILES]
     assert all(re.fullmatch(r"[0-9a-f]{12}", parse_qs(urlsplit(url).query)["v"][0]) for url in added)
 
