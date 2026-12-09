@@ -57,6 +57,8 @@ class TurnMeta:
     voice: bool = False
     # The words the turn went out as: a saved mishearing's meant words (memory/mishearings.py).
     taken_as: str | None = None
+    # Said on the phone app's own Assist screen for the Hey Auri chat, which shows the reply (chat_voice.py).
+    chat_voice: bool = False
     # Lines the picture tools put under the reply in the chat (pictures.chat_block), and the turn's
     # drawings so far (one a turn): conversation/custom_services/picture_services.py.
     pictures: list[str] = field(default_factory=list)
@@ -66,9 +68,12 @@ class TurnMeta:
 def household_persons(hass: HomeAssistant, login_people: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
     """Home Assistant persons as {entity_id, name, user_id}.
 
-    With login_people, persons whose login is marked LOGIN_NOT_A_PERSON are left out.
+    With login_people, persons whose login is marked LOGIN_NOT_A_PERSON are left out, and so are those whose login
+    someone else here uses (Admin, when it's Will who signs in as admin): they're one person. Someone who uses another
+    login stays, whoever uses their own.
     """
-    hidden = {user_id for user_id, used_by in (login_people or {}).items() if used_by == LOGIN_NOT_A_PERSON}
+    login_people = login_people or {}
+    hidden = {user_id for user_id, used_by in login_people.items() if used_by == LOGIN_NOT_A_PERSON}
     persons = []
     for state in hass.states.async_all("person"):
         name = str(state.attributes.get("friendly_name") or state.name or "").strip()
@@ -81,7 +86,13 @@ def household_persons(hass: HomeAssistant, login_people: Mapping[str, str] | Non
                 "user_id": state.attributes.get("user_id"),
             }
         )
-    return persons
+    users = set(login_people.values())
+    here = {person["entity_id"] for person in persons}
+    return [
+        person
+        for person in persons
+        if person["entity_id"] in users or login_people.get(person["user_id"] or "") not in here
+    ]
 
 
 async def async_resolve_speaker(

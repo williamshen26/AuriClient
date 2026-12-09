@@ -311,7 +311,12 @@ def shows_in_chat(hass: HomeAssistant, turn: TurnMeta | None) -> bool:
     (Android, iOS, CarPlay, watches), send a device and show plain text. Typed turns aren't spoken, and
     Hey Auri's voice leaves the picture lines out (without_pictures); another voice would read them, so a
     home with a pipeline that pairs Auri with another voice gets pictures on notes instead.
+
+    What's said to the Hey Auri chat through the app's Assist screen shows in the chat too: the app, and whatever
+    voice reads it, only get the words (chat_voice.py).
     """
+    if turn is not None and turn.chat_voice:
+        return True
     if turn is None or not turn.user_id or turn.device_id:
         return False
     return not _another_voice_reads_auri(hass)

@@ -18,7 +18,7 @@ from homeassistant.util import dt as dt_util
 
 from ..const import CONF_MEMORY_LOGIN_PEOPLE
 from ..memory.guest import CHECK_OUT_GRACE
-from ..memory.identity import household_persons
+from ..memory.identity import LOGIN_NOT_A_PERSON, household_persons
 from .guest_name import name_request
 from .schedule import stay_active
 
@@ -28,7 +28,13 @@ def stay_context(hass: HomeAssistant, options: Mapping[str, Any]) -> dict[str, b
     now, tz = dt_util.now(), dt_util.get_default_time_zone()
     active = stay_active(options, now, tz, CHECK_OUT_GRACE)
     household_home = False
-    for person in household_persons(hass, options.get(CONF_MEMORY_LOGIN_PEOPLE)):
+    # A person whose login someone else uses still counts here: it may be the one their phone is tracked with.
+    services = {
+        user_id: used_by
+        for user_id, used_by in (options.get(CONF_MEMORY_LOGIN_PEOPLE) or {}).items()
+        if used_by == LOGIN_NOT_A_PERSON
+    }
+    for person in household_persons(hass, services):
         state = hass.states.get(person["entity_id"])
         if state is not None and state.state == STATE_HOME:
             household_home = True

@@ -37,6 +37,7 @@ from ..attachments import ConversationPhotos, async_photos_in_text
 from ..bookings.automatic_mode import stay_context
 from ..bookings.guest_name import async_mark_asked
 from ..cache import reset_processed_entities
+from ..chat_voice import SpokenTurn, async_get_chat_voice
 from ..exceptions import SaaSRequestError, ToolExecutionError
 from .follow_up import FollowUpTracker
 from .helpers import build_context_snapshot, get_response_language
@@ -45,7 +46,7 @@ from .local_tool_executor import MEMORY_TOOL_NAMES, LocalToolExecutor
 from .skill_guess import SkillGuesses
 from ..memory.identity import Speaker, TurnMeta, async_resolve_speaker
 from ..metric_service import RequestLatencyMetricService
-from ..pictures import shows_in_chat
+from ..pictures import shows_in_chat, without_pictures
 from ..saas_client import SaaSClient, SaaSTurnResponse
 from ..stickers import SALUTE, quick_salute, sticker_markdown
 
@@ -315,12 +316,36 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
         """Process one conversation turn via the SaaS backend."""
         timeline.mark(self.hass, "agent_start")
         try:
+            spoken = async_get_chat_voice(self.hass).turn(user_input)
+            if spoken is not None and user_input.text != VOICE_AGENT_ERROR_ACCOUNT_NOT_ACTIVE:
+                return await self._async_process_spoken(user_input, spoken)
             return await self._async_process_turn(user_input)
         finally:
             timeline.mark(self.hass, "agent_done")
 
+    async def _async_process_spoken(
+        self, user_input: conversation.ConversationInput, spoken: SpokenTurn
+    ) -> conversation.ConversationResult:
+        """Said to the Hey Auri chat through the phone app's Assist screen (chat_voice.py): answered in the chat's
+        conversation and shown there. The app gets the words, in the conversation it started."""
+        if spoken.first and user_input.device_id:
+            # They tapped the mic for this: not heard from one left open by the chat's last reply.
+            self.follow_ups.note_wake(user_input.device_id)
+        result = await self._async_process_turn(spoken.as_chat(user_input), chat_voice=True)
+        response = result.response
+        reply = response.speech.get("plain", {}).get("speech") or ""
+        if reply:  # no reply: it wasn't said to Auri
+            async_get_chat_voice(self.hass).publish(
+                spoken, reply, error=response.response_type is intent.IntentResponseType.ERROR
+            )
+            words = without_pictures(reply)
+            if words != reply:
+                response.async_set_speech(words)
+        result.conversation_id = spoken.assist_id
+        return result
+
     async def _async_process_turn(
-        self, user_input: conversation.ConversationInput
+        self, user_input: conversation.ConversationInput, *, chat_voice: bool = False
     ) -> conversation.ConversationResult:
         if user_input.text == VOICE_AGENT_ERROR_ACCOUNT_NOT_ACTIVE:
             intent_response = intent.IntentResponse(language=user_input.language)
@@ -333,6 +358,8 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
             )
 
         conversation_id = user_input.conversation_id or str(uuid.uuid4())
+        # Whose it is, for the chat's mic to go on in it (chat_voice.py).
+        async_get_chat_voice(self.hass).note_conversation(conversation_id, user_input.context.user_id)
         reset_processed_entities(conversation_id)
         # Photos attached in the Hey Auri chat page: their links become markers ("[Photo <id>]") before the words go
         # anywhere (the cloud, memory, the turn log), and the conversation's photos go with every request.
@@ -340,6 +367,9 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
         if attached:
             user_input = dataclasses.replace(user_input, text=with_markers)
             await self.photos.async_add(conversation_id, attached)
+        if async_get_chat_voice(self.hass).take_mine(user_input.context.user_id, conversation_id):
+            # Typed in the Hey Auri chat, or said after a tap on its mic: always answered.
+            self.follow_ups.start_over(conversation_id)
         heard = self.follow_ups.begin_turn(conversation_id, user_input.device_id, user_input.text)
         if heard.echo:
             # The satellite heard its own reply (ESPHome before 2026.11 can open the mic too early).
@@ -373,6 +403,7 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
             device_id=user_input.device_id,
             user_id=user_input.context.user_id,
             language=user_input.language,
+            chat_voice=chat_voice,
         )
         # A reply shown on a screen that draws pictures may have a sticker above it (stickers.py). Only then is the
         # model told about stickers: a satellite's prompt stays as it was.

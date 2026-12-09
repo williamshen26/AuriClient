@@ -58,11 +58,13 @@ NO_YOUTUBE_MESSAGE = "No video: YouTube isn't available in this home's country. 
 # from a satellite, 2026-11-25 prompt_bench).
 WHERE = {
     "chat": "The picture is under your reply.",
+    "chat_voice": "The picture is in the Hey Auri chat, behind the screen they're talking to. Say it's in the chat, not \"here is\".",
     "sticky_note": "Not on a screen here: the picture is on a new sticky note. Say it's on the sticky notes, not \"here is\".",
     "drawing": "It's being drawn and will be on a new sticky note in a moment: say so.",
 }
 VIDEO_WHERE = {
     "chat": "The video is under your reply: tap it to watch on YouTube.",
+    "chat_voice": "The video is in the Hey Auri chat, behind the screen they're talking to, to tap and watch on YouTube. Say it's in the chat.",
     "sticky_note": "Not on a screen here: the video is on a new sticky note, to tap and watch on YouTube. Say it's on the sticky notes.",
 }
 
@@ -115,7 +117,8 @@ class PictureToolService:
             _LOGGER.warning("Couldn't keep the photo found for %r: %s", english, err)
             return {"success": False, "error": "failed"}
         # where first: the model reads it before the rest.
-        result: dict[str, Any] = {"where": WHERE[shown], "success": True, "shown_in": shown, "title": picture.title}
+        result: dict[str, Any] = {"where": _where(WHERE, shown, turn), "success": True, "shown_in": shown,
+                                  "title": picture.title}
         if answer.get("description"):
             result["about"] = str(answer["description"])[:200]
         return result
@@ -147,7 +150,9 @@ class PictureToolService:
             self._draw(payload, turn, on_note=on_note, state=state), "hey_auri_client drawing"
         )
         try:
-            done, _ = await asyncio.wait({task}, timeout=DRAW_WAIT_SECONDS if in_chat else SATELLITE_WAIT_SECONDS)
+            # Someone waiting for a spoken answer doesn't wait as long.
+            typed = in_chat and not (turn is not None and turn.chat_voice)
+            done, _ = await asyncio.wait({task}, timeout=DRAW_WAIT_SECONDS if typed else SATELLITE_WAIT_SECONDS)
         except asyncio.CancelledError:
             state["late"] = True
             raise
@@ -182,7 +187,7 @@ class PictureToolService:
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Couldn't keep a drawing: %s", err)
             return {"success": False, "error": "failed"}
-        result = {"where": WHERE[shown], "success": True, "shown_in": shown, "title": picture.title}
+        result = {"where": _where(WHERE, shown, turn), "success": True, "shown_in": shown, "title": picture.title}
         if answer.get("left") is not None:
             result["drawings_left_today"] = answer["left"]
         return result
@@ -229,7 +234,7 @@ class PictureToolService:
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Couldn't show the video found for %r: %s", english or subject, err)
             return {"success": False, "error": "failed"}
-        return {"where": VIDEO_WHERE[shown], "success": True, "shown_in": shown, "title": title}
+        return {"where": _where(VIDEO_WHERE, shown, turn), "success": True, "shown_in": shown, "title": title}
 
     # ── show_camera ──────────────────────────────────────────────────────────
 
@@ -246,7 +251,7 @@ class PictureToolService:
         url = async_sign_path(self.hass, f"/api/camera_proxy/{entity_id}", CAMERA_LINK)
         alt = " ".join(str(state.name).replace("[", " ").replace("]", " ").split())
         turn.pictures.append(f"![{alt}]({url})")
-        return {"where": WHERE["chat"], "success": True, "shown_in": "chat", "camera": state.name}
+        return {"where": _where(WHERE, "chat", turn), "success": True, "shown_in": "chat", "camera": state.name}
 
     # ── Shared ───────────────────────────────────────────────────────────────
 
@@ -288,6 +293,11 @@ class PictureToolService:
         except Exception as err:  # noqa: BLE001 (a timeout, the connection, anything else)
             _LOGGER.warning("Couldn't reach Hey Auri to %s a picture: %s", action, type(err).__name__)
         return {"success": False, "error": "failed"}
+
+
+def _where(places: dict[str, str], shown: str, turn: TurnMeta | None) -> str:
+    """Where a picture or video went, for the model to say."""
+    return places["chat_voice" if shown == "chat" and turn is not None and turn.chat_voice else shown]
 
 
 def _decode(data: Any) -> bytes:

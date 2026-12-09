@@ -14,6 +14,8 @@ and the time of the last reply that kept listening:
 - a satellite's turn right after its firmware said the user woke it (esphome.auri_wake_word: the
   wake word or the button, also in the middle of a reply) was started by the user, whatever the
   window says: it starts over and is never treated as from the open mic.
+- a message the Hey Auri chat says its person started (typed, or a tap on its mic; chat_voice.py)
+  starts over too. Only its mic reopened by itself after a reply counts as the open mic.
 
 Home Assistant doesn't tell an agent how a request started. Without the wake-word event (stock
 firmware, the phone app), the window can't tell a wake-word request made soon after an unanswered
@@ -95,6 +97,10 @@ class FollowUpTracker:
     def note_wake(self, device_id: str) -> None:
         """A satellite's firmware started a request for the user: the wake word or the button."""
         self._woken_at[device_id] = self._clock()
+
+    def start_over(self, conversation_id: str) -> None:
+        """The user started the next turn in this conversation: it isn't from an open mic."""
+        self._chain(conversation_id).listened_at = None
 
     def begin_turn(self, conversation_id: str, device_id: str | None, text: str) -> TurnStart:
         now = self._clock()

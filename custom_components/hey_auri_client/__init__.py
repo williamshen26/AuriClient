@@ -48,6 +48,7 @@ from .const import (
 from .conversation.custom_services.timer_services import RUNTIME_TIMERS
 from .conversation.services import async_setup_services
 from .attachments import async_register as async_register_attachments
+from .chat_voice import async_register as async_register_chat_voice
 from .dashboards import async_setup_dashboards
 from .frontend import async_register_frontend_resources
 from .pictures import EXPIRY_INTERVAL as PICTURE_EXPIRY_INTERVAL, async_expire_pictures
@@ -95,6 +96,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async_register_pictures_view(hass)
     # Photos attached in the Hey Auri chat page, their short links, and the page's agents (attachments.py).
     async_register_attachments(hass)
+    # The chat's mic in the phone apps at an http address, through the app's Assist screen (chat_voice.py).
+    async_register_chat_voice(hass)
 
     store: Store[dict[str, list[str]]] = runtime.setdefault(
         "media_player_sources_store",

@@ -21,8 +21,9 @@
 //   with the run's handler id; an empty frame ends it). The words then go out like a typed message, with the photos
 //   attached, which a whole pipeline run couldn't carry. After a spoken message Auri's reply is spoken too (a "tts"
 //   run of the same pipeline), unless replies are muted; a reply that asks something opens the mic again.
-//   Browsers only give the microphone to secure pages (https, or the hub itself as localhost): on an http address the
-//   mic says so instead.
+//   Browsers only give the microphone to secure pages (https, or the hub itself as localhost). On an http address, as
+//   hubs are at home, the mic opens the phone app's own Assist screen, which listens anyway; the hub brings what's said
+//   there, and Auri's replies, into this chat (chat_voice.py). In a browser there, the mic says it needs https.
 
 const AURI_CHAT_MAX_PHOTOS = 3;
 const AURI_CHAT_UPLOAD_SIDE = 2048;
@@ -81,6 +82,7 @@ const AURI_CHAT_TEXT = {
   voiceInsecure:
     "Voice needs a secure connection. Open Home Assistant at its https address (your remote address) to talk to Auri here.",
   voiceNoPipeline: "No voice assistant with speech-to-text is set up in Home Assistant.",
+  voiceNoAuri: "No voice assistant in Home Assistant uses Hey Auri yet (Settings → Voice assistants).",
   micBlocked: "The microphone is blocked: allow it for this site in the browser's settings.",
   micMissing: "No microphone was found.",
   micBusy: "Another app is using the microphone.",
@@ -310,8 +312,10 @@ const AURI_CHAT_STYLE = `
   }
   textarea {
     flex: 1 1 auto;
-    min-height: 22px;
-    max-height: 9.5em;
+    /* _grow sets the height to the scrollHeight, which counts the padding: so does this height. */
+    box-sizing: border-box;
+    min-height: 42px;
+    max-height: 152px;
     resize: none;
     border: none;
     outline: none;
@@ -321,7 +325,7 @@ const AURI_CHAT_STYLE = `
     color: var(--primary-text-color);
     font: inherit;
     font-size: 16px;
-    line-height: 1.4;
+    line-height: 22px;
   }
   textarea:focus-visible {
     box-shadow: 0 0 0 2px var(--primary-color);
@@ -597,13 +601,19 @@ class AuriChat extends HTMLElement {
     this._pipeline = undefined; // the pipeline voice uses (undefined: not looked up yet; null: none)
     this._player = null; // plays the spoken replies (made in a tap on the mic, which Safari needs)
     this._speaking = 0; // the spoken reply under way, so a newer one wins
+    this._spokenTurns = null; // what's said through the app's Assist screen: the subscription, a promise
     this._build();
+  }
+
+  connectedCallback() {
+    this._followApp();
   }
 
   disconnectedCallback() {
     // Leaving the page stops the microphone and the speaking.
     this._cancelVoice();
     this._stopSpeaking();
+    this._unfollowApp();
   }
 
   get speakReplies() {
@@ -630,6 +640,7 @@ class AuriChat extends HTMLElement {
     this._hass = hass;
     if (first && hass) {
       this._restore();
+      this._followApp();
       this._findAgent();
       auriChatLoadMarkdown().then(() => customElements.whenDefined("ha-markdown")).then(() => this._renderLog());
     }
@@ -865,6 +876,7 @@ class AuriChat extends HTMLElement {
             photos: Array.isArray(message.photos) ? message.photos.map(String) : [],
             error: Boolean(message.error),
             notice: Boolean(message.notice),
+            turn: typeof message.turn === "string" ? message.turn : undefined,
           }));
         this._conversationId = typeof kept.conversationId === "string" ? kept.conversationId : null;
       }
@@ -1003,7 +1015,8 @@ class AuriChat extends HTMLElement {
     this._mic.disabled = !listening && (!usable || this._busy || uploading);
   }
 
-  async _send(spoken = false) {
+  // reopened: heard from the mic that opened by itself after Auri's question, so it may not have been said to Auri.
+  async _send(spoken = false, reopened = false) {
     this._updateSend();
     if (this._sendButton.disabled) {
       return;
@@ -1029,13 +1042,20 @@ class AuriChat extends HTMLElement {
       const request = { type: "conversation/process", text, agent_id: this._agentId };
       if (this._conversationId) {
         request.conversation_id = this._conversationId;
+        if (!reopened) {
+          // Typed, or said after a tap: Auri always answers it. Not awaited: the hub takes messages in order.
+          const mine = { type: "hey_auri_client/chat_voice/mine", conversation_id: this._conversationId };
+          this._hass.callWS(mine).catch(() => {});
+        }
       }
       const result = await this._hass.callWS(request);
       this._conversationId = result?.conversation_id || this._conversationId;
       const response = result?.response || {};
       const speech = response.speech?.plain?.speech || "";
       const error = response.response_type === "error";
-      this._messages.push({ who: "auri", text: speech || AURI_CHAT_TEXT.failed, photos: [], error });
+      if (speech || error || !reopened) {
+        this._messages.push({ who: "auri", text: speech || AURI_CHAT_TEXT.failed, photos: [], error });
+      } // else Auri stayed silent: it wasn't said to Auri
       if (spoken && speech && !error) {
         // Spoken back, as Assist does after a spoken question; a reply that asks something opens the mic again.
         this._speakReply(speech, Boolean(result?.continue_conversation));
@@ -1059,12 +1079,18 @@ class AuriChat extends HTMLElement {
 
   async _toggleVoice() {
     if (this._voice) {
-      // A second tap ends it: Home Assistant writes down what it heard so far.
+      // A second tap ends it: Home Assistant writes down what it heard so far, and it was said to Auri.
+      this._voice.reopened = false;
       this._endAudio(this._voice);
       return;
     }
     if (!auriChatVoiceSupported()) {
-      this._say(AURI_CHAT_TEXT.voiceInsecure);
+      const app = this._app();
+      if (app) {
+        await this._talkInApp(app);
+      } else {
+        this._say(AURI_CHAT_TEXT.voiceInsecure);
+      }
       return;
     }
     this._unlockPlayer(); // in the tap itself, before anything is awaited
@@ -1094,7 +1120,91 @@ class AuriChat extends HTMLElement {
     return this._pipeline;
   }
 
-  async _listen() {
+  // The phone app, when the mic needs its Assist screen: this page isn't secure (null: it is, or it's in a browser).
+  _app() {
+    const app = this._hass?.auth?.external;
+    return !auriChatVoiceSupported() && app?.config?.hasAssist && typeof app.fireMessage === "function" ? app : null;
+  }
+
+  // What's said on the app's Assist screen, from now on and lately (the app may have reloaded this page meanwhile).
+  _followApp() {
+    const app = this.isConnected ? this._app() : null;
+    this._mic.classList.toggle("unavailable", !auriChatVoiceSupported() && !this._app());
+    if (!app || this._spokenTurns) {
+      return this._spokenTurns;
+    }
+    const following = this._hass.connection.subscribeMessage((turn) => this._spokenTurn(turn), {
+      type: "hey_auri_client/chat_voice/subscribe",
+    });
+    this._spokenTurns = following;
+    following.catch(() => {
+      if (this._spokenTurns === following) {
+        this._spokenTurns = null; // the next tap on the mic tries again
+      }
+    });
+    return following;
+  }
+
+  _unfollowApp() {
+    const following = this._spokenTurns;
+    this._spokenTurns = null;
+    following?.then((unsubscribe) => unsubscribe()).catch(() => {});
+  }
+
+  // The app's Assist screen comes up listening, with Auri's pipeline: the hub knows it's for this chat.
+  async _talkInApp(app) {
+    const pipeline = await this._voicePipeline();
+    if (!pipeline || pipeline.conversation_engine !== this._agentId) {
+      this._say(AURI_CHAT_TEXT.voiceNoAuri);
+      return;
+    }
+    if (this._busy) {
+      return;
+    }
+    try {
+      await this._followApp();
+      const started = await this._hass.callWS({
+        type: "hey_auri_client/chat_voice/start",
+        conversation_id: this._conversationId,
+        photos: this._chips.filter((chip) => chip.state === "ready").map((chip) => chip.link),
+      });
+      this._conversationId = started.conversation_id;
+      this._save();
+      app.fireMessage({ type: "assist/show", payload: { pipeline_id: pipeline.id, start_listening: true } });
+    } catch (err) {
+      this._say(`${AURI_CHAT_TEXT.voiceFailed}: ${err?.message || err?.code || err}`);
+    }
+  }
+
+  // Said on the app's Assist screen, and Auri's reply: each once, and only this chat's.
+  _spokenTurn(turn) {
+    if (
+      !turn?.id ||
+      turn.conversation_id !== this._conversationId ||
+      this._messages.some((message) => message.turn === turn.id)
+    ) {
+      return;
+    }
+    const photos = Array.isArray(turn.photos) ? turn.photos.map(String) : [];
+    this._messages.push({ who: "user", text: String(turn.said || ""), photos, error: false, turn: turn.id });
+    this._messages.push({
+      who: "auri",
+      text: String(turn.reply || AURI_CHAT_TEXT.failed),
+      photos: [],
+      error: Boolean(turn.error),
+      turn: turn.id,
+    });
+    // The photos attached here went with the words.
+    const sent = this._chips.filter((chip) => photos.includes(chip.link));
+    sent.forEach((chip) => this._forgetChip(chip));
+    this._chips = this._chips.filter((chip) => !sent.includes(chip));
+    this._save();
+    this._renderChips();
+    this._renderLog();
+    this._updateSend();
+  }
+
+  async _listen(reopened = false) {
     const pipeline = await this._voicePipeline();
     if (!pipeline) {
       this._say(AURI_CHAT_TEXT.voiceNoPipeline);
@@ -1104,6 +1214,7 @@ class AuriChat extends HTMLElement {
       return;
     }
     const voice = {
+      reopened, // by itself, after Auri's reply: not by a tap
       handlerId: null,
       sttStarted: false,
       ended: false, // no more audio (Home Assistant heard the end, or a tap)
@@ -1218,7 +1329,7 @@ class AuriChat extends HTMLElement {
       if (words) {
         this._input.value = words;
         this._grow();
-        this._sendWhenUploaded();
+        this._sendWhenUploaded(voice.reopened);
       } else {
         auriChatToast(this, AURI_CHAT_TEXT.notHeard);
       }
@@ -1300,11 +1411,11 @@ class AuriChat extends HTMLElement {
   }
 
   // The spoken words go out as soon as the photos attached meanwhile are up (at most 30 s).
-  async _sendWhenUploaded() {
+  async _sendWhenUploaded(reopened) {
     for (let waited = 0; waited < 30000 && this._chips.some((chip) => chip.state === "uploading"); waited += 200) {
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
-    this._send(true);
+    this._send(true, reopened);
   }
 
   _renderVoice() {
@@ -1363,7 +1474,7 @@ class AuriChat extends HTMLElement {
       }
       this._player.onended = () => {
         if (token === this._speaking && listenAfter && !this._voice && !this._busy && auriChatVoiceSupported()) {
-          this._listen();
+          this._listen(true);
         }
       };
       this._player.src = this._hass.hassUrl ? this._hass.hassUrl(url) : url;
