@@ -12,6 +12,7 @@ from custom_components.hey_auri_client.conversation.custom_services.automation_c
     automation_retry,
     domain_mismatches,
     unknown_entities,
+    unknown_fields,
 )
 
 # What Auri saved on the user's hub for "turn off the light when no motion is detected in kitchen" (found 2026-12-04).
@@ -154,3 +155,151 @@ def test_both_at_once() -> None:
     assert "light.turn_off does nothing to switch.kitchen_light: use switch.turn_off." in retry
     assert "binary_sensor.kitchen_motion, x.y aren't entities in this home" in retry
     assert retry.endswith("Then call add_automation again with the fixed automation.")
+
+
+# What Auri saved on the user's hub for "notify me 30 minutes before any calendar event" (found 2026-12-09): the
+# notification said "时间：" with nothing after it, as a calendar trigger's event has start, not start_time.
+CALENDAR_NOTICE = {
+    "alias": "Calendar Event Notification 30 Minutes Before",
+    "description": "Send a push notification 30 minutes before any calendar event starts.",
+    "mode": "single",
+    "triggers": [{"platform": "calendar", "entity_id": "calendar.home_calendar", "event": "start", "offset": "-00:30:00"}],
+    "actions": [{
+        "action": "notify.notify",
+        "data": {
+            "title": "日程提醒: {{ trigger.calendar_event.summary }}",
+            "message": "事件详情：{{ trigger.calendar_event.description | default('无详细描述', true) }}\n"
+                       "时间：{{ trigger.calendar_event.start_time }}\n"
+                       "地点：{{ trigger.calendar_event.location | default('无', true) }}",
+        },
+    }],
+}
+
+
+def test_a_calendar_field_that_does_not_exist_goes_back_with_the_real_ones() -> None:
+    fields = unknown_fields(CALENDAR_NOTICE)
+    retry = automation_retry("add_automation", [], [], fields)
+
+    assert fields == [
+        "trigger.calendar_event has no start_time: it has all_day, description, end, location, recurrence_id, rrule, "
+        "start, status, summary, uid."
+    ]
+    assert "A template reads a field that doesn't exist" in retry
+    assert retry.endswith("Then call add_automation again with the fixed automation.")
+
+
+def test_the_fixed_calendar_notice_passes() -> None:
+    message = "时间：{{ as_timestamp(trigger.calendar_event.start) | timestamp_custom('%H:%M') }}"
+    fixed = {**CALENDAR_NOTICE, "actions": [{"action": "notify.notify", "data": {"message": message}}]}
+
+    assert unknown_fields(fixed) == []
+
+
+def test_brackets_and_dict_methods_are_read_too() -> None:
+    config = {**CALENDAR_NOTICE, "actions": [{"action": "notify.notify", "data": {"message": (
+        "{{ trigger['calendar_event']['begin'] }} {{ trigger.calendar_event.get('start') }}"
+    )}}]}
+
+    assert unknown_fields(config) == [
+        "trigger.calendar_event has no begin: it has all_day, description, end, location, recurrence_id, rrule, "
+        "start, status, summary, uid."
+    ]
+
+
+@pytest.mark.parametrize(
+    ("template", "problem"),
+    [
+        ("{{ trigger.to_state.attribute.brightness }}", "trigger.to_state has no attribute:"),
+        ("{{ trigger.new_state.state }}", "trigger has no new_state:"),
+        ("{{ trigger.to_state.value }}", "trigger.to_state has no value:"),
+        ("{% if trigger.from_state.status == 'on' %}x{% endif %}", "trigger.from_state has no status:"),
+    ],
+)
+def test_state_trigger_fields(template: str, problem: str) -> None:
+    config = {
+        "triggers": [{"trigger": "state", "entity_id": "binary_sensor.door", "to": "on"}],
+        "conditions": [{"condition": "template", "value_template": template}],
+        "actions": [{"action": "notify.notify", "data": {"message": "hi"}}],
+    }
+
+    [sentence] = unknown_fields(config)
+    assert sentence.startswith(problem)
+
+
+def test_real_state_trigger_fields_pass() -> None:
+    config = {
+        "triggers": [{"trigger": "state", "entity_id": "sensor.temp"}],
+        "actions": [{"action": "notify.notify", "data": {"message": (
+            "{{ trigger.to_state.name }} is {{ trigger.to_state.state }} {{ trigger.to_state.attributes.unit_of_measurement }}"
+            " (was {{ trigger.from_state.state }}, {{ trigger.to_state.last_changed.isoformat() }}) {{ trigger.id }}"
+            " {{ trigger.entity_id }} {{ trigger.for }}"
+        )}}],
+    }
+
+    assert unknown_fields(config) == []
+
+
+def test_a_field_is_fine_when_any_trigger_has_it() -> None:
+    config = {
+        "triggers": [
+            {"trigger": "state", "entity_id": "binary_sensor.door"},
+            {"trigger": "time", "at": "07:00:00"},
+        ],
+        "actions": [{"action": "notify.notify", "data": {"message": "{{ trigger.now }} {{ trigger.to_state.state }}"}}],
+    }
+
+    assert unknown_fields(config) == []
+
+
+def test_an_unknown_trigger_platform_is_not_checked() -> None:
+    config = {
+        "triggers": [{"trigger": "device", "device_id": "abc", "domain": "zha", "type": "remote_button_short_press"}],
+        "actions": [{"action": "notify.notify", "data": {"message": "{{ trigger.anything.at_all }}"}}],
+    }
+
+    assert unknown_fields(config) == []
+
+
+def test_data_whose_shape_depends_on_what_came_in_is_not_checked() -> None:
+    config = {
+        "triggers": [{"trigger": "webhook", "webhook_id": "x"}, {"trigger": "event", "event_type": "my_event"}],
+        "actions": [{"action": "notify.notify", "data": {"message": (
+            "{{ trigger.json.anything.deep }} {{ trigger.event.data.whatever }} {{ trigger.query.q }}"
+        )}}],
+    }
+
+    assert unknown_fields(config) == []
+
+
+def test_device_states_in_templates() -> None:
+    config = {
+        "triggers": [{"trigger": "time", "at": "07:00:00"}],
+        "actions": [{"action": "notify.notify", "data": {"message": (
+            "{{ states.sensor.outside.value }} {{ states.sensor.outside.state }} {{ states.sensor.outside.attributes.x }}"
+            " {{ states('sensor.outside') }}"
+        )}}],
+    }
+
+    assert unknown_fields(config) == [
+        "states.sensor.outside has no value: it has as_dict, attributes, context, domain, entity_id, last_changed, "
+        "last_changed_timestamp, last_reported, last_reported_timestamp, last_updated, last_updated_timestamp, name, "
+        "object_id, state, state_with_unit."
+    ]
+
+
+def test_a_template_with_a_syntax_error_is_left_to_home_assistant() -> None:
+    config = {**CALENDAR_NOTICE, "actions": [{"action": "notify.notify", "data": {"message": "{{ trigger.calendar_event.start_time"}}]}
+
+    assert unknown_fields(config) == []
+
+
+def test_all_three_at_once() -> None:
+    retry = automation_retry(
+        "update_automation",
+        [("light.turn_off", "switch.kitchen_light")],
+        ["x.y"],
+        unknown_fields(CALENDAR_NOTICE),
+    )
+
+    assert retry.index("use switch.turn_off") < retry.index("x.y isn't an entity") < retry.index("has no start_time")
+    assert retry.endswith("Then call update_automation again with the fixed automation.")

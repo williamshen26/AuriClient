@@ -19,7 +19,7 @@ from homeassistant.helpers.entity_registry import async_get
 from homeassistant.util import dt as dt_util
 
 from ..file_util import read_from_file
-from .automation_check import automation_retry, domain_mismatches, unknown_entities
+from .automation_check import automation_retry, domain_mismatches, unknown_entities, unknown_fields
 
 _LOGGER = logging.getLogger(__package__)
 
@@ -199,7 +199,8 @@ def _cant_work(hass: HomeAssistant, config: dict[str, Any], tool_name: str, prev
         lambda entity_id: hass.states.get(entity_id) is not None or registry.async_get(entity_id) is not None,
         previous,
     )
-    return automation_retry(tool_name, mismatches, unknown) if mismatches or unknown else None
+    fields = unknown_fields(config)
+    return automation_retry(tool_name, mismatches, unknown, fields) if mismatches or unknown or fields else None
 
 
 async def add_automation_from_yaml(

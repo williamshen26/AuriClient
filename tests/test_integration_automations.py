@@ -161,6 +161,27 @@ async def test_add_sends_back_an_entity_the_home_doesnt_have(hass: HomeAssistant
     assert not automations_file.exists()
 
 
+async def test_add_sends_back_a_field_a_template_reads_that_doesnt_exist(
+    hass: HomeAssistant, automations_file: Path
+) -> None:
+    """Found on the user's hub 2026-12-09: the notification's time was empty (start_time; a calendar event has start)."""
+    notice = {
+        "alias": "Kitchen light notice",
+        "description": "Tells the phone when the kitchen light changes.",
+        "triggers": [{"trigger": "state", "entity_id": "switch.kitchen_light"}],
+        "actions": [{"action": "notify.notify", "data": {"message": "Now {{ trigger.to_state.value }}"}}],
+    }
+
+    result = await add_automation_from_yaml(hass, yaml.safe_dump(notice))
+
+    assert result["success"] is False
+    assert "trigger.to_state has no value: it has " in result["retry"]
+    assert not automations_file.exists()
+
+    notice["actions"][0]["data"]["message"] = "Now {{ trigger.to_state.state }}"
+    assert await add_automation_from_yaml(hass, yaml.safe_dump(notice)) == {"success": True}
+
+
 async def test_update_may_keep_an_entity_that_was_removed(hass: HomeAssistant, automations_file: Path) -> None:
     """As on the user's hub now: the kitchen switch left Home Assistant, and its automation can still be fixed."""
     automations_file.write_text(yaml.safe_dump([{"id": "1", **KITCHEN_OFF}]), encoding="utf-8")
