@@ -275,6 +275,26 @@ async def test_automatic_mode_hears_about_the_stay_and_the_household(
     assert mode_report(client.payloads[0]["context"]["stay"]) == (True, True)
 
 
+async def test_the_request_says_when_the_guests_check_out_while_they_stay(
+    hass: HomeAssistant, booking_sync, aioclient_mock, freezer
+) -> None:
+    entry, sync = booking_sync
+    await async_setup_component(hass, "homeassistant", {})
+    assert stay_context(hass, entry.options)["check_out"] is None  # no stay
+    serve(aioclient_mock, A, B)
+    await sync.async_sync()  # HMAAAAAAAA: Oct 20 15:00 to Oct 25 11:00
+    assert stay_context(hass, entry.options)["check_out"] is None  # before check-in
+
+    freezer.move_to("2026-10-21 09:00:00-07:00")
+    agent = ThinOpenAIAgent(hass, entry)
+    agent.client = client = FakeClient()
+    await say(agent, "Our flight is AC110.")
+    assert client.payloads[0]["context"]["stay"]["check_out"] == "2026-10-25T11:00:00-07:00"
+
+    freezer.move_to("2026-10-25 11:00:00-07:00")  # their alarms end now too (alarms.py)
+    assert stay_context(hass, entry.options)["check_out"] is None
+
+
 class ScriptedClient:
     """The backend, answering turns and tool results from a script and keeping what it was sent."""
 

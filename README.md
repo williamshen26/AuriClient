@@ -506,7 +506,7 @@ The **Auri Memory** sensor (`sensor.auri_memory`) shows whether memory works: `d
   - the exposed entities' IDs, names, aliases, states, areas and selected attributes;
   - your home's location (latitude and longitude, time zone, country);
   - the current time, the Home Assistant user's name, the language, and which device and area you're speaking from;
-  - whether a booking is under way, whether anyone from your household is home (yes or no, not who), and whether Auri should ask the guests their name;
+  - whether a booking is under way and when its guests check out, whether anyone from your household is home (yes or no, not who), and whether Auri should ask the guests their name;
   - whether the reply will be shown on a screen (Home Assistant's web Assist dialog or the Hey Auri chat), where Auri may add a sticker.
 - **For voice**: your audio, to transcribe it, with the words speech-to-text should expect (the names and other names of your household's people and pets, your guest's name during a stay, "Auri", and the names and aliases of your rooms and of the devices exposed to Auri), and Auri's reply text, to turn it into speech. When a satellite starts listening after a quiet half-minute, two signed requests with nothing in them get the cloud ready while you speak. As soon as you stop speaking, the words heard so far go to the cloud (again as further words arrive) so it can guess which of Auri's skills the request needs, such as lights or timers, and have it ready: the same words the request sends a moment later. The cloud keeps none of it.
 - **Whether the signed-in user is an administrator** (yes or no), so automations are offered only to administrators.
