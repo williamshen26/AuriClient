@@ -1,7 +1,7 @@
 {
   "domain": "hey_auri_client",
   "name": "Hey Auri Client",
-  "after_dependencies": ["assist_pipeline", "mobile_app"],
+  "after_dependencies": ["assist_pipeline", "ffmpeg", "mobile_app"],
   "codeowners": ["@williamshen26"],
   "config_flow": true,
   "dependencies": [

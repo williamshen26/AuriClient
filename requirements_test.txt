@@ -15,3 +15,6 @@ ical==14.3.0
 # The version Home Assistant 2026.10.1's Music Assistant integration requires (with music-assistant-models):
 # tests/test_music_pairs.py checks the shapes conversation/music_pairs.py reads against it. Bump with Home Assistant.
 music-assistant-client==1.5.1
+# The version Home Assistant 2026.10.1 ships. Unpinned, pip took habluetooth 10 (2026-12-20), which dropped
+# util.recover_adapter that the test plugin patches, and every test failed at setup. Bump with Home Assistant.
+habluetooth==7.1.2
