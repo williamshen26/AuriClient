@@ -4,7 +4,7 @@ By the backend's rule for the account's setting (calendars.py): owner or guest a
 account set to Automatic, owner only when no stay is under way and someone from the household is
 home. The dashboard shows the Guest Calendar and the Guest Shopping List while it says guest, and the
 household's otherwise; installers can automate around it too. Its attributes give the account's
-setting, both calendars and both shopping lists.
+setting, both calendars, both shopping lists and the Home issues page.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.config_entries import ConfigEntry
 
 from ..calendars import GUEST, HOME, AuriCalendars
+from ..issues_panel import ISSUES_PANEL
 
 
 class AuriModeSensor(SensorEntity):
@@ -46,4 +47,7 @@ class AuriModeSensor(SensorEntity):
             "guest_calendar": self._calendars.entity_for(GUEST),
             "home_shopping_list": self._calendars.list_for(HOME),
             "guest_shopping_list": self._calendars.list_for(GUEST),
+            # The Home issues page (issues_panel.py): its card is on the Home dashboard in owner mode, for
+            # administrators.
+            "issues_panel": f"/{ISSUES_PANEL}",
         }

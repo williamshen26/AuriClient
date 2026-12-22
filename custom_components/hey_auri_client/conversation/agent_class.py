@@ -36,6 +36,7 @@ from .. import timeline
 from ..attachments import ConversationPhotos, async_photos_in_text
 from ..bookings.automatic_mode import stay_context
 from ..bookings.guest_name import async_mark_asked
+from ..issues import get_issues
 from ..cache import reset_processed_entities
 from ..chat_voice import SpokenTurn, async_get_chat_voice
 from ..exceptions import SaaSRequestError, ToolExecutionError
@@ -138,6 +139,11 @@ def _with_pictures(reply: str, turn: TurnMeta) -> str:
     if not turn.pictures:
         return reply
     return "\n\n".join([reply.rstrip(), *turn.pictures]).strip()
+
+
+def _asks_something(reply: str) -> bool:
+    """Whether a reply asks a question: a question mark in any of the usual scripts (Latin, CJK full-width, Arabic)."""
+    return any(mark in reply for mark in ("?", "？", "؟"))
 
 
 def _on_screen(hass: HomeAssistant, reply: str, turn: TurnMeta, sticker: str | None) -> str:
@@ -383,8 +389,16 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
         # For the dashboard's Automatic mode (the backend decides the mode from
         # this), and for asking the guests their name.
         stay = stay_context(self.hass, self.entry.options)
+        # Guests' reports of problems for the Home Issues list, and the check-out question (issues.py).
+        issues = get_issues(self.hass)
+        if issues is not None:
+            stay.update(issues.stay_flags(self.entry.options))
         if user_input.context.user_id is None and user_input.device_id is None:
-            stay["ask_name"] = False  # an automation talking to Auri: nobody would answer
+            # An automation talking to Auri: nobody would answer.
+            stay["ask_name"] = False
+            stay["ask_issues"] = False
+        if stay.get("ask_issues"):
+            stay["ask_name"] = False  # on the last evening, the check-out question instead
         context["stay"] = stay
         speaker = await async_resolve_speaker(
             self.hass,
@@ -548,9 +562,15 @@ class ThinOpenAIAgent(conversation.AbstractConversationAgent):
         )
         # Without a message from Hey Auri it passed on: that isn't about the household.
         self._log_turn(user_input, turn, reply=_without_announcement(response), tool_names=tool_names)
-        # This reply was to ask the guests their name: that's once for the stay.
-        if stay["ask_name"] and turn.mode == "guest":
+        # This reply was to ask the guests their name: that's once for the stay. Only when it did ask something:
+        # after a device command the model sometimes just confirms ("Office light is on.", 2026-12-21), and the
+        # question then waits for the next reply instead of being lost for the stay.
+        asked = _asks_something(response.content or "")
+        if stay["ask_name"] and turn.mode == "guest" and asked:
             async_mark_asked(self.hass, self.entry)
+        # And this one to ask whether anything was broken: once for the stay too.
+        if stay.get("ask_issues") and turn.mode == "guest" and issues is not None and asked:
+            issues.mark_asked()
 
         self.hass.bus.async_fire(
             EVENT_CONVERSATION_FINISHED,

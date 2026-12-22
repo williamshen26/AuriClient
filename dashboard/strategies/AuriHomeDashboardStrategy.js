@@ -26,10 +26,12 @@ export class AuriHomeDashboardStrategy {
       guest: mode?.attributes?.guest_calendar ?? null,
       modeEntity: mode ? "sensor.auri_mode" : null,
     };
-    // The household's shopping list, and the guests' once the home hosts (from the mode sensor too).
+    // The household's shopping list, and the guests' once the home hosts (from the mode sensor too), with the
+    // Home issues card for the household only.
     const todoEntity = {
       home: config?.todo_entity ?? mode?.attributes?.home_shopping_list ?? "todo.shopping_list",
       guest: mode?.attributes?.guest_shopping_list ?? null,
+      issues: mode?.attributes?.issues_panel ?? null,
       modeEntity: calendars.modeEntity,
     };
 

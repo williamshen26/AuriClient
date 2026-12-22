@@ -31,6 +31,7 @@ from .const import (
     DATA_ALARMS,
     DATA_CALENDARS,
     DATA_BOOKINGS,
+    DATA_ISSUES,
     DATA_MEMORY,
     DATA_SKILL_GUESS,
     DATA_SECURITY_REPORT,
@@ -44,16 +45,20 @@ from .const import (
     ROOT_RUNTIME,
     RUNTIME_ALARMS,
     RUNTIME_CALENDARS,
+    RUNTIME_ISSUES,
 )
 from .conversation.custom_services.timer_services import RUNTIME_TIMERS
 from .conversation.services import async_setup_services
 from .attachments import async_register as async_register_attachments
 from .chat_voice import async_register as async_register_chat_voice
+from .issues_panel import async_register as async_register_issues_panel
 from .dashboards import async_setup_dashboards
 from .frontend import async_register_frontend_resources
+from .issues import AuriIssues
 from .pictures import EXPIRY_INTERVAL as PICTURE_EXPIRY_INTERVAL, async_expire_pictures
 from .pictures import async_register_view as async_register_pictures_view
 from .memory.legacy import relocate_legacy_user_data
+from .bookings.presence_notice import async_delete_presence_issue
 from .memory.logins import async_delete_logins_issue, async_update_logins_issue
 from .memory.names import async_delete_names_issue, async_update_names_issue
 from .memory.runtime import MemoryRuntime
@@ -98,6 +103,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async_register_attachments(hass)
     # The chat's mic in the phone apps at an http address, through the app's Assist screen (chat_voice.py).
     async_register_chat_voice(hass)
+    # The Home issues page's commands, its photo and video uploads, and their links (issues_panel.py).
+    async_register_issues_panel(hass)
 
     store: Store[dict[str, list[str]]] = runtime.setdefault(
         "media_player_sources_store",
@@ -194,9 +201,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # The Home and Guest Calendars, chosen by the account's mode, which every backend answer carries.
     calendars = AuriCalendars(hass, entry, bookings, check_account=agent.client.async_check_account)
     agent.client.on_account_mode = calendars.note_account_mode
+    # The owner's cloud copy switch comes with the same answers: whether Hey Auri's off-site backup location
+    # is offered (backup.py). Known from the last time before the entry loads, so the location is right from the start.
+    await _async_load_offsite_backups(hass)
+    agent.client.on_cloud_copy = lambda enabled: _note_cloud_copy(hass, enabled)
     # The household's alarms don't ring while Auri is in guest mode, and their switches say so.
     alarms.mode = calendars.mode
     entry.async_on_unload(calendars.async_add_listener(alarms.mode_changed))
+    # Problems with the home (guests' reports, the household's own), for the household only, in the Home issues
+    # panel; the pass over a stay's conversations runs just before its guest memory is erased.
+    issues = AuriIssues(hass, entry, memory_api=memory.api, client=lambda: agent.client)
+    # Fix for me: every answer says when the account's repairs last changed; the hub then fetches their statuses.
+    agent.client.on_repairs_changed = issues.repairs.note_changed
+    memory.before_guest_erase = issues.async_before_guest_erase
     client_version = str(integration.version or "unknown")
 
     data = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
@@ -210,10 +227,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data[DATA_TIMERS] = timers
     data[DATA_ALARMS] = alarms
     data[DATA_CALENDARS] = calendars
+    data[DATA_ISSUES] = issues
     runtime = hass.data[DOMAIN].setdefault("runtime", dict(ROOT_RUNTIME))
     runtime[RUNTIME_TIMERS] = timers
     runtime[RUNTIME_ALARMS] = alarms
     runtime[RUNTIME_CALENDARS] = calendars
+    runtime[RUNTIME_ISSUES] = issues
 
     # Connects in the background; conversations work (without memory) meanwhile.
     await memory.async_start()
@@ -228,9 +247,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Once Home Assistant runs: setting up a Local Calendar loads that integration. It also asks
         # for the account's mode setting, then and every few minutes, for the calendar the dashboard shows.
         await calendars.async_start()
+        # Once Home Assistant runs: an old Local To-do "Home Issues" (before 0.3.0) is loaded by then, to move its items.
+        await issues.async_start()
 
     entry.async_on_unload(async_at_started(hass, _async_start_calendars))
     entry.async_on_unload(calendars.async_stop)
+    entry.async_on_unload(issues.async_stop)
 
     async def _async_check_logins(hass: HomeAssistant) -> None:
         await async_update_logins_issue(hass, entry)
@@ -283,13 +305,33 @@ def _notify_backup_listeners(hass: HomeAssistant) -> None:
 
 
 async def _async_offer_offsite_backups(hass: HomeAssistant) -> None:
-    """Add Hey Auri to the automatic backup locations the first time it's offered. Never raises."""
+    """Keep Hey Auri among the automatic backup locations as the owner's cloud copy switch says. Never raises."""
     try:
         from .backup import async_offer_offsite  # pylint: disable=import-outside-toplevel
 
         await async_offer_offsite(hass)
     except Exception:  # noqa: BLE001 (a backup setting must never break the integration)
         _LOGGER.exception("Couldn't add Hey Auri to the automatic backup locations")
+
+
+async def _async_load_offsite_backups(hass: HomeAssistant) -> None:
+    """What the hub keeps about Hey Auri's off-site location (the cloud copy switch as last heard). Never raises."""
+    try:
+        from .backup import async_load_offsite  # pylint: disable=import-outside-toplevel
+
+        await async_load_offsite(hass)
+    except Exception:  # noqa: BLE001 (ImportError too: Home Assistant's backup code can't load here)
+        _LOGGER.debug("Couldn't load Hey Auri's off-site backup settings", exc_info=True)
+
+
+@callback
+def _note_cloud_copy(hass: HomeAssistant, enabled: bool) -> None:
+    """The account's cloud copy switch, from an answer of Hey Auri's: the off-site location follows it."""
+    try:
+        from .backup import note_cloud_copy  # pylint: disable=import-outside-toplevel
+    except ImportError:  # Home Assistant's backup code can't load here: no off-site location
+        return
+    note_cloud_copy(hass, enabled)
 
 
 async def _async_report_security(hass: HomeAssistant, entry: ConfigEntry, client_version: str) -> None:
@@ -319,6 +361,10 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
     await async_update_logins_issue(hass, entry)
     # And memory off removes the one about names spelled two ways.
     await async_update_names_issue(hass, entry, memory)
+    # Who uses each login also decides whose phone counts for Automatic mode.
+    calendars: AuriCalendars | None = data.get(DATA_CALENDARS)
+    if calendars is not None and calendars.account_mode is not None:
+        calendars.update_presence_notice()
     # Another account chosen under Auri support: from now on, its sign-ins are announced.
     support: SupportSessions | None = data.get(DATA_SUPPORT)
     if support is not None:
@@ -371,6 +417,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime = hass.data[DOMAIN].get("runtime") or {}
     if calendars is not None and runtime.get(RUNTIME_CALENDARS) is calendars:
         runtime.pop(RUNTIME_CALENDARS)
+    issues: AuriIssues | None = data.get(DATA_ISSUES)
+    if issues is not None and runtime.get(RUNTIME_ISSUES) is issues:
+        runtime.pop(RUNTIME_ISSUES)
     ha_conversation.async_unset_agent(hass, entry)
     bookings: BookingSync | None = data.get(DATA_BOOKINGS)
     if bookings is not None:
@@ -385,5 +434,6 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove the integration's Repairs notices with it."""
     async_delete_logins_issue(hass, entry.entry_id)
     async_delete_names_issue(hass, entry.entry_id)
+    async_delete_presence_issue(hass, entry.entry_id)
     async_delete_security_issues(hass)
     ir.async_delete_issue(hass, DOMAIN, OLD_TIMER_AUTOMATION_ISSUE)

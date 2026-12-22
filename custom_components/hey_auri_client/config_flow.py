@@ -309,6 +309,27 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
 
+DASHBOARD_URL = "https://hey-auri.com/dashboard"
+
+
+def _cloud_copy_text(hass: HomeAssistant) -> str:
+    """The owner's cloud copy switch as the hub last heard it (backup.cloud_copy). Shown, not changed, here: it's
+    the account owner's choice, kept on the account (the cloud refuses uploads when it's off), so it changes only
+    on the Hey Auri dashboard."""
+    from .backup import NOT_OFFERED_COUNTRIES, cloud_copy  # backup imports HA's backup component
+
+    if str(hass.config.country or "").upper() in NOT_OFFERED_COUNTRIES:
+        return "\n\n**Cloud copy:** not offered where Home Assistant's country is mainland China."
+    state = cloud_copy(hass)
+    if state is None:
+        status = "not known yet (your hub hears it the next time it talks to Hey Auri)"
+    elif state:
+        status = "on: nightly backups also go to Hey Auri's storage in Canada"
+    else:
+        status = "off: backups stay on this hub"
+    return f"\n\n**Cloud copy:** {status}. The account owner changes it on the [Hey Auri dashboard]({DASHBOARD_URL}) under Hub security."
+
+
 class OptionsFlow(config_entries.OptionsFlow):
     """Handle options for the thin frontend integration."""
 
@@ -318,10 +339,11 @@ class OptionsFlow(config_entries.OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Show options group menu."""
+        """Show options group menu, with the account's cloud copy switch (read-only here)."""
         return self.async_show_menu(
             step_id="init",
             menu_options=["general", "guest", "booking_calendar", "memory", "logins", "support", "metrics"],
+            description_placeholders={"cloud_copy": _cloud_copy_text(self.hass)},
         )
 
     async def async_step_general(

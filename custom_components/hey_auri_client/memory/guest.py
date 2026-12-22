@@ -2,10 +2,12 @@
 
 Guests get the same memory owners have, but in a schema of their own
 (auri_guest_memory) that holds the current stay only. It's started again,
-seeded from the guest details in Guest Settings, when the host asks for it
-or a new stay is entered (a new booking ID, or a new check-in when there is
-no booking ID). An hour after check-out it's erased, and it stays closed
-(nothing recalled, kept or learned) until the next stay is entered; it's
+seeded from the guest details in Guest Settings, at the stay's check-in (a
+new booking ID, or a new check-in when there is no booking ID) or when the
+host asks for it. An hour after check-out it's erased, and it stays closed
+(nothing recalled, kept or learned) until the next stay's check-in, even
+once Guest Settings hold that stay: whoever talks to Auri in between (a
+cleaner, the household while presence is wrong) isn't those guests. It's
 also erased when guest memory is switched off. Nothing here ever reads or
 writes the owner's memory.
 """
@@ -52,6 +54,42 @@ def stay_over(options: Mapping[str, Any], now: datetime | None = None) -> bool:
     """Whether the stay has ended (its erase time has passed); guest memory is closed until the next stay."""
     erase_at = guest_erase_time(options)
     return erase_at is not None and (now or dt_util.now()) >= erase_at
+
+
+def stay_not_started(options: Mapping[str, Any], now: datetime | None = None) -> bool:
+    """Whether Guest Settings hold a stay whose check-in is still ahead (none without a check-in)."""
+    check_in = parse_stay_time(options.get(CONF_CHECK_IN))
+    return check_in is not None and (now or dt_util.now()) < check_in
+
+
+def before_check_in_day(options: Mapping[str, Any], now: datetime | None = None) -> bool:
+    """Whether it's still before the held stay's check-in day. Whoever is here in guest mode isn't those guests yet
+    (a cleaner, the household while presence is wrong): what Auri adds for them goes at the check-in (alarms.py,
+    calendars.py). On the check-in day itself they may be the guests, arriving early."""
+    check_in = parse_stay_time(options.get(CONF_CHECK_IN))
+    return check_in is not None and dt_util.as_local(now or dt_util.now()).date() < dt_util.as_local(check_in).date()
+
+
+def check_in_words(options: Mapping[str, Any]) -> str:
+    """The held stay's check-in as "15:00 on Wednesday 2026-12-23" (the home's time); "" without one."""
+    check_in = parse_stay_time(options.get(CONF_CHECK_IN))
+    return f"{dt_util.as_local(check_in):%H:%M on %A %Y-%m-%d}" if check_in else ""
+
+
+def guest_memory_closed(options: Mapping[str, Any], now: datetime | None = None) -> bool:
+    """Guest memory is closed (nothing recalled, kept or learned) between stays: from a stay's erase time to the
+    next one's check-in."""
+    now = now or dt_util.now()
+    return stay_over(options, now) or stay_not_started(options, now)
+
+
+def next_guest_change(options: Mapping[str, Any], now: datetime | None = None) -> datetime | None:
+    """When guest memory next opens (the stay's check-in) or is erased (an hour after check-out); None if neither
+    is ahead."""
+    now = now or dt_util.now()
+    moments = [parse_stay_time(options.get(CONF_CHECK_IN)), guest_erase_time(options)]
+    ahead = [moment for moment in moments if moment is not None and moment > now]
+    return min(ahead) if ahead else None
 
 
 def stay_key(options: Mapping[str, Any]) -> str:

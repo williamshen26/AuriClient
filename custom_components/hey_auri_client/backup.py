@@ -12,8 +12,14 @@ through Hey Auri's servers, and the hub holds no storage keys.
 - Restoring on another hub: sign it in with the same Hey Auri account, and its Backups page lists these;
   restoring one needs the backup key, which Auri staff keep in their vault.
 - Not offered in mainland China: the home's backups would leave China.
-- The first time it's offered, it's added to the automatic backup locations, once. Removing it later
-  sticks, and the hourly summary tells Hey Auri (backup_offsite).
+- The owner's switch, "Also keep a copy in Hey Auri's cloud (Canada)" on the Hey Auri dashboard, comes with
+  every answer of Hey Auri's conversation API (cloud_copy; SaaSClient.on_cloud_copy) and is kept here across
+  restarts. New accounts start with it off. Off: Hey Auri leaves the automatic backup locations (the hub's own
+  disk takes its place if it was the only one) and isn't offered; the backups stay at home. On again: offered,
+  and put back in the automatic backups. Until the hub has heard the switch, nothing is added.
+- With the switch on, the location is added to the automatic backup locations once. Removing it later
+  sticks (until the owner turns the switch off and on again), and the hourly summary tells Hey Auri
+  (backup_offsite).
 
 The summary (security.py) also carries the automatic backup schedule, the copies kept, and a fingerprint
 of the backup key (backup_key_id): 16 hex characters of a SHA-256, which can't be turned back into the
@@ -71,11 +77,18 @@ _DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read
 _CALL_TIMEOUT_SECONDS = 30
 _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 _STORE_VERSION = 1
+# {"added_at": when Hey Auri was added to the automatic backups, "cloud_copy": the account's switch as last heard}
 _STORE_KEY = f"{DOMAIN}_offsite_backup"
 DATA_BACKUP_AGENT_LISTENERS = f"{DOMAIN}_backup_agent_listeners"
 # Waits between tries (tests skip them).
 _sleep = asyncio.sleep
-_DATA_OFFERED_ONCE = f"{DOMAIN}_offsite_offered_once"
+# The store, loaded once: {"store": Store, "saved": what's kept}.
+_DATA_STATE = f"{DOMAIN}_offsite_state"
+_DATA_LOCK = f"{DOMAIN}_offsite_lock"
+# Turned back on, the location is put back in the automatic backups once Home Assistant has loaded it again
+# (in a task of its own): tried this often, this far apart, then hourly.
+_RELOAD_TRIES = 20
+_RELOAD_WAIT_SECONDS = 0.5
 
 
 def backup_key_id(key: str) -> str:
@@ -87,8 +100,16 @@ def backup_key_id(key: str) -> str:
 
 
 def offered(hass: HomeAssistant) -> bool:
-    """Whether this home gets Hey Auri's off-site location (not where the backups would leave the country)."""
-    return str(hass.config.country or "").upper() not in NOT_OFFERED_COUNTRIES
+    """Whether this hub gets Hey Auri's off-site location: not where the backups would leave the country, and not
+    while the owner has Hey Auri's cloud copy off."""
+    return str(hass.config.country or "").upper() not in NOT_OFFERED_COUNTRIES and cloud_copy(hass) is not False
+
+
+def cloud_copy(hass: HomeAssistant) -> bool | None:
+    """The account's cloud copy switch as the hub last heard it: True, False, or None before it has."""
+    state = hass.data.get(_DATA_STATE)
+    value = state["saved"].get("cloud_copy") if state else None
+    return value if isinstance(value, bool) else None
 
 
 # ── Home Assistant's backup platform ─────────────────────────────────────────
@@ -421,18 +442,37 @@ def backup_summary(hass: HomeAssistant) -> dict[str, Any]:
     return summary
 
 
-async def async_offer_offsite(hass: HomeAssistant) -> bool:
-    """Add Hey Auri to the automatic backup locations, once per hub; whether it's been done.
+async def async_load_offsite(hass: HomeAssistant) -> dict[str, Any]:
+    """What the hub keeps about the location, loaded once: {"store": Store, "saved": {added_at, cloud_copy}}.
 
-    Removing the location later sticks: this never adds it again. Tried at start and hourly until the
-    backup integration has the agent loaded.
+    Loaded as the entry sets up, before it's loaded, so the location is offered (or not) from the start.
     """
-    if not offered(hass) or hass.data.get(_DATA_OFFERED_ONCE):
-        return bool(hass.data.get(_DATA_OFFERED_ONCE))
-    store: Store[dict[str, Any]] = Store(hass, _STORE_VERSION, _STORE_KEY)
-    saved = await store.async_load() or {}
-    if saved.get("added_at"):
-        hass.data[_DATA_OFFERED_ONCE] = True
+    state = hass.data.get(_DATA_STATE)
+    if state is None:
+        store: Store[dict[str, Any]] = Store(hass, _STORE_VERSION, _STORE_KEY)
+        saved = await store.async_load() or {}
+        state = hass.data.setdefault(_DATA_STATE, {"store": store, "saved": dict(saved)})
+    return state
+
+
+async def async_offer_offsite(hass: HomeAssistant) -> bool:
+    """Keep Hey Auri's place among the automatic backup locations in step with the owner's switch.
+
+    - Switch on: added once per hub. Removing it later in Home Assistant sticks: this doesn't add it again,
+      unless the owner turns the switch off and on again (async_follow_cloud_copy).
+    - Switch off: taken out if it's there.
+    - Not heard yet: nothing, until Hey Auri's answer says.
+    Whether there's nothing left to do; False until the switch is heard and the backup integration has the
+    location loaded. Tried at start, hourly, and when the switch changes.
+    """
+    state = await async_load_offsite(hass)
+    switch = cloud_copy(hass)
+    if switch is False:
+        _leave_automatic_backups(hass)
+        return True
+    if switch is None:
+        return False
+    if not offered(hass) or state["saved"].get("added_at"):
         return True
     try:
         manager = async_get_manager(hass)
@@ -444,6 +484,65 @@ async def async_offer_offsite(hass: HomeAssistant) -> bool:
     if OFFSITE_AGENT_ID not in agent_ids:
         manager.config.update(create_backup={"agent_ids": [*agent_ids, OFFSITE_AGENT_ID]})
         _LOGGER.info("Added Hey Auri to Home Assistant's automatic backup locations")
-    await store.async_save({"added_at": dt_util.utcnow().isoformat()})
-    hass.data[_DATA_OFFERED_ONCE] = True
+    state["saved"]["added_at"] = dt_util.utcnow().isoformat()
+    await state["store"].async_save(dict(state["saved"]))
     return True
+
+
+@callback
+def note_cloud_copy(hass: HomeAssistant, enabled: Any) -> None:
+    """The account's cloud copy switch, from an answer of Hey Auri's (SaaSClient.on_cloud_copy): followed if it changed."""
+    if not isinstance(enabled, bool) or (_DATA_STATE in hass.data and cloud_copy(hass) is enabled):
+        return
+    hass.async_create_background_task(async_follow_cloud_copy(hass, enabled), "hey_auri_client cloud copy")
+
+
+async def async_follow_cloud_copy(hass: HomeAssistant, enabled: bool) -> None:
+    """Follow the owner's switch. Never raises.
+
+    - Off: Hey Auri leaves the automatic backup locations first (Home Assistant puts a location that's chosen
+      but missing in Repairs), then isn't offered.
+    - On after off: offered again, and put back in the automatic backups (the owner's choice overrides the
+      "added once" record).
+    - Heard for the first time: as before the switch existed (an existing hub keeps its own choice).
+    """
+    async with hass.data.setdefault(_DATA_LOCK, asyncio.Lock()):
+        try:
+            state = await async_load_offsite(hass)
+            before = cloud_copy(hass)
+            if before is enabled:
+                return
+            saved = state["saved"]
+            if not enabled:
+                _leave_automatic_backups(hass)
+            elif before is False:
+                saved.pop("added_at", None)
+            saved["cloud_copy"] = enabled
+            await state["store"].async_save(dict(saved))
+            if before is not None:
+                _LOGGER.info("Hey Auri's cloud copy was turned %s for this account", "on" if enabled else "off")
+            # Home Assistant asks for the agents again: the location goes, or comes back.
+            async_notify_backup_listeners(hass)
+        except Exception:  # noqa: BLE001 (a backup setting must never break the integration)
+            _LOGGER.exception("Couldn't follow Hey Auri's cloud copy setting")
+            return
+    if enabled:
+        for _ in range(_RELOAD_TRIES):
+            if await async_offer_offsite(hass):
+                return
+            await _sleep(_RELOAD_WAIT_SECONDS)
+
+
+def _leave_automatic_backups(hass: HomeAssistant) -> None:
+    """Take Hey Auri out of the automatic backup locations. If it was the only one, the hub's own disk takes its
+    place, so the backups go on at home."""
+    try:
+        manager = async_get_manager(hass)
+        agent_ids = list(manager.config.data.create_backup.agent_ids or [])
+    except Exception:  # noqa: BLE001 (backups not set up: nothing chosen)
+        return
+    if OFFSITE_AGENT_ID not in agent_ids:
+        return
+    remaining = [agent_id for agent_id in agent_ids if agent_id != OFFSITE_AGENT_ID] or list(manager.local_backup_agents)[:1]
+    manager.config.update(create_backup={"agent_ids": remaining})
+    _LOGGER.info("Took Hey Auri out of Home Assistant's automatic backup locations: its cloud copy is off")

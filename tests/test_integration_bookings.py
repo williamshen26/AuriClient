@@ -35,6 +35,7 @@ from custom_components.hey_auri_client.const import (  # noqa: E402
     CONF_GUEST_ASKED_NAME,
     CONF_GUEST_COUNT,
     CONF_GUEST_NAME,
+    CONF_GUEST_PHONE_NUMBER,
     CONF_MEMORY_LOGIN_PEOPLE,
     CONF_NOTES,
     CONF_SHARED_SECRET,
@@ -283,7 +284,15 @@ async def test_the_request_says_when_the_guests_check_out_while_they_stay(
     assert stay_context(hass, entry.options)["check_out"] is None  # no stay
     serve(aioclient_mock, A, B)
     await sync.async_sync()  # HMAAAAAAAA: Oct 20 15:00 to Oct 25 11:00
-    assert stay_context(hass, entry.options)["check_out"] is None  # before check-in
+    # The day before check-in nobody here is those guests: the backend gets their check-in instead.
+    stay = stay_context(hass, entry.options)
+    assert stay["check_out"] is None and stay["next_check_in"] == "2026-10-20T15:00:00-07:00"
+
+    # On the check-in day whoever is here counts as the arriving guests, who may be early.
+    freezer.move_to("2026-10-20 10:00:00-07:00")
+    stay = stay_context(hass, entry.options)
+    assert stay["check_out"] == "2026-10-25T11:00:00-07:00" and stay["next_check_in"] is None
+    assert stay["active"] is False
 
     freezer.move_to("2026-10-21 09:00:00-07:00")
     agent = ThinOpenAIAgent(hass, entry)
@@ -293,6 +302,46 @@ async def test_the_request_says_when_the_guests_check_out_while_they_stay(
 
     freezer.move_to("2026-10-25 11:00:00-07:00")  # their alarms end now too (alarms.py)
     assert stay_context(hass, entry.options)["check_out"] is None
+
+
+async def test_guest_data_says_whether_the_stay_is_under_way(
+    hass: HomeAssistant, booking_sync, aioclient_mock, freezer
+) -> None:
+    """Between stays Guest Settings hold the next booking. On 2026-12-16 Auri gave its check-out to the household,
+    in guest mode, as theirs, and set an airport alarm for that day."""
+    entry, sync = booking_sync
+    guest = GuestToolService(hass)
+    serve(aioclient_mock, A, B)
+    await sync.async_sync()  # HMAAAAAAAA: Oct 20 15:00 to Oct 25 11:00
+    hass.config_entries.async_update_entry(entry, options={**entry.options, CONF_GUEST_PHONE_NUMBER: "+16045551234"})
+
+    data = await guest.get_guest_data({})
+    assert data["stay"] == "upcoming" and data["booking_id"] == "HMAAAAAAAA"
+    assert "No guests are staying right now" in data["note"] and "arriving early" not in data["note"]
+    assert "guest_phone_number" not in data  # a ride's text message doesn't go to the next guests
+    # The note says when they come and go, and what to say. The check-in and check-out instructions carry it too:
+    # on 2026-12-22 "When is checkout?" was answered from check_out_instruction, as the asker's own check-out.
+    next_guests = ("No guests are staying right now. The next guests arrive Tuesday Oct 20 at 3:00 PM and check out "
+                   "Sunday Oct 25 at 11:00 AM.")
+    assert data["note"].startswith(next_guests)
+    # In the instructions' content itself: with only a note beside it the model ignored it (prompt_bench, 0 of 20).
+    for tool, kind in ((guest.check_out_instruction, "check-out"), (guest.check_in_instruction, "check-in")):
+        answer = await tool({})
+        assert answer["stay"] == "upcoming" and answer["content"].startswith(f"{next_guests} Their {kind} instructions: ")
+
+    freezer.move_to("2026-10-20 13:00:00-07:00")  # the check-in day: they may be early
+    data = await guest.get_guest_data({})
+    assert data["stay"] == "upcoming" and "arriving early" in data["note"]
+    assert data["guest_phone_number"] == "+16045551234"
+
+    freezer.move_to("2026-10-21 09:00:00-07:00")
+    data = await guest.get_guest_data({})
+    assert data["stay"] == "staying" and "note" not in data and data["guest_phone_number"] == "+16045551234"
+    assert "note" not in await guest.check_out_instruction({})
+
+    freezer.move_to("2026-10-25 11:30:00-07:00")  # leaving a little late
+    data = await guest.get_guest_data({})
+    assert data["stay"] == "checked_out" and "checked out" in data["note"] and "guest_phone_number" not in data
 
 
 class ScriptedClient:

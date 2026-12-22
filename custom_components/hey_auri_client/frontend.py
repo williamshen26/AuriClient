@@ -1,8 +1,9 @@
 """Serves this integration's bundled frontend files: the Home dashboard's strategies (dashboard/ in the repository,
 built into www/auri-dashboard.js), the session QR card, the sticky note card, the Hey Auri chat page and card, the
 two community cards the dashboards build with (auto-entities and timer-bar-card; licences in
-www/THIRD_PARTY_LICENSES.md), and Auri's stickers (www/stickers, stickers.py). The chat page is also a sidebar item
-("Hey Auri") for every signed-in person."""
+www/THIRD_PARTY_LICENSES.md), Auri's stickers (www/stickers, stickers.py), and the Home issues page and card
+(www/auri-issues.js, issues_panel.py). The chat page is also a sidebar item ("Hey Auri") for every signed-in person;
+Home issues ("Home issues") for administrators only."""
 from __future__ import annotations
 
 import hashlib
@@ -15,6 +16,7 @@ from homeassistant.core import HomeAssistant
 
 from . import stickers
 from .const import DOMAIN
+from .issues_panel import ISSUES_PANEL
 
 _WWW_DIR = Path(__file__).parent / "www"
 # Served at /hey_auri_client/<file> and loaded on every page. These used to be copied to /config/www by hand and
@@ -26,8 +28,10 @@ _PAGE_FILES = (
     "auri-sticky-note-card.js",  # the sticky note card (the Home dashboard and the Sticky Notes view), and Auri's
     # videos playing in the chat, which needs to be on every page
     "auri-chat.js",  # the Hey Auri chat: the sidebar page (CHAT_PANEL) and a card for dashboards
+    "auri-issues.js",  # Home issues: the sidebar page (ISSUES_PANEL) and the Home dashboard's card
 )
 _CHAT_FILE = "auri-chat.js"
+_ISSUES_FILE = "auri-issues.js"
 # The chat page in the sidebar, for everyone signed in (not only administrators). It's a page of its own because the
 # phone apps hand Home Assistant's Assist button to their own Assist screen, where nothing can be added.
 CHAT_PANEL = "hey-auri"
@@ -91,4 +95,17 @@ async def async_register_frontend_resources(hass: HomeAssistant) -> None:
                 config={"_panel_custom": {"name": "auri-chat-panel", "module_url": url, "embed_iframe": False,
                                           "trust_external": False, "handle_safe_area": True}},
                 require_admin=False,
+            )
+        if name == _ISSUES_FILE:
+            # Problems with the home, their photos and videos: the household's administrators only (guests use
+            # Home Assistant too, on a tablet login). Every command behind it checks for an administrator as well.
+            async_register_built_in_panel(
+                hass,
+                component_name="custom",
+                sidebar_title="Home issues",
+                sidebar_icon="mdi:home-alert-outline",
+                frontend_url_path=ISSUES_PANEL,
+                config={"_panel_custom": {"name": "auri-issues-panel", "module_url": url, "embed_iframe": False,
+                                          "trust_external": False, "handle_safe_area": True}},
+                require_admin=True,
             )

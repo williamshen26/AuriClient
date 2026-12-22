@@ -42,6 +42,7 @@ from custom_components.hey_auri_client.alarms import (  # noqa: E402
 )
 from custom_components.hey_auri_client.const import (  # noqa: E402
     CONF_BOOKING_ID,
+    CONF_CHECK_IN,
     CONF_CHECK_OUT,
     CONF_CLIENT_ID,
     CONF_SHARED_SECRET,
@@ -507,6 +508,37 @@ async def test_guests_see_only_their_own_alarms_and_they_go_at_check_out(hass: H
 
     await home.advance_to(freezer, "2026-11-20T11:00:10-08:00")
     assert [a.id for a in home.alarms.alarms()] == [owners["alarm_id"]]
+
+
+async def test_a_guest_alarm_set_between_stays_goes_at_the_next_check_in(hass: HomeAssistant, home: Home, freezer) -> None:
+    """Guest Settings hold the next booking between stays. On 2026-12-16 the household, in guest mode, set an
+    airport alarm that would have rung for the next guests."""
+    hass.config_entries.async_update_entry(
+        home.entry,
+        options={CONF_BOOKING_ID: "B2", CONF_CHECK_IN: "2026-11-20T15:00:00", CONF_CHECK_OUT: "2026-11-23T11:00:00"},
+    )
+    bedroom = home.satellite("Bedroom satellite", area="Bedroom")
+    guest = turn(bedroom.id, mode="guest")
+    # Wednesday, before Friday's check-in day.
+    early = (await home.call("set_alarm", guest, time="07:00"))["alarm"]
+    assert "cleared_at_check_in" not in early  # it rings before they come
+    leftover = (await home.call("set_alarm", guest, time="11:20", date="2026-11-22"))["alarm"]
+    assert "15:00 on Friday 2026-11-20" in leftover["cleared_at_check_in"]
+    listed = (await home.call("list_alarms", guest))["alarms"]
+    assert {a["alarm_id"] for a in listed} == {early["alarm_id"], leftover["alarm_id"]}
+
+    await home.advance_to(freezer, "2026-11-19T07:00:05-08:00")
+    assert bedroom.rings() == 1
+
+    # On the check-in day an alarm is the arriving guests' (they may be early).
+    await home.advance_to(freezer, "2026-11-20T13:00:00-08:00")
+    arriving = (await home.call("set_alarm", guest, time="08:00", days="daily"))["alarm"]
+    assert "cleared_at_check_in" not in arriving
+
+    await home.advance_to(freezer, "2026-11-20T15:00:10-08:00")
+    assert [a.id for a in home.alarms.alarms()] == [arriving["alarm_id"]]
+    listed = (await home.call("list_alarms", guest))["alarms"]
+    assert [a["alarm_id"] for a in listed] == [arriving["alarm_id"]]
 
 
 async def test_the_households_alarms_pause_while_guests_stay(hass: HomeAssistant, home: Home, freezer) -> None:

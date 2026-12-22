@@ -9,6 +9,7 @@ backup details' format, the backup settings), so a Home Assistant update that ch
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import inspect
@@ -36,11 +37,13 @@ from homeassistant.components.backup import (  # noqa: E402
 from homeassistant.components.backup import config as backup_config  # noqa: E402
 from homeassistant.config_entries import ConfigEntryState  # noqa: E402
 from homeassistant.core import HomeAssistant  # noqa: E402
+from homeassistant.helpers import issue_registry as ir  # noqa: E402
 from homeassistant.setup import async_setup_component  # noqa: E402
 
 from custom_components.hey_auri_client import backup as offsite  # noqa: E402
 from custom_components.hey_auri_client.const import CONF_CLIENT_ID, CONF_SHARED_SECRET, DATA_AGENT, DOMAIN  # noqa: E402
 from custom_components.hey_auri_client.exceptions import SaaSRequestError  # noqa: E402
+from custom_components.hey_auri_client.saas_client import SaaSClient  # noqa: E402
 
 KEY = "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ12"
 # The same vector as AuriService's tests/test_support_logins.py: the hub and the staff vault fingerprint alike.
@@ -476,21 +479,165 @@ async def test_not_offered_in_mainland_china(hass: HomeAssistant, world) -> None
     assert [agent.agent_id for agent in await offsite.async_get_backup_agents(hass)] == [offsite.OFFSITE_AGENT_ID]
 
 
+async def _switch_heard(hass: HomeAssistant, enabled: bool) -> None:
+    """The account's cloud copy switch, as if the hub had heard it before (no change to follow)."""
+    state = await offsite.async_load_offsite(hass)
+    state["saved"]["cloud_copy"] = enabled
+
+
+async def _turned(hass: HomeAssistant, enabled: bool) -> None:
+    """The owner turned the switch, the hub heard it in an answer, and Home Assistant reloaded the locations."""
+    await offsite.async_follow_cloud_copy(hass, enabled)
+    await hass.async_block_till_done()
+
+
+def _unavailable_issue(hass: HomeAssistant) -> Any:
+    """Home Assistant's Repairs notice for a chosen location it can't find."""
+    return ir.async_get(hass).async_get_issue("backup", f"automatic_backup_agents_unavailable_{offsite.OFFSITE_AGENT_ID}")
+
+
+@pytest.fixture
+def reloads(monkeypatch) -> None:
+    """Waits that let Home Assistant reload the locations (in a task of its own) before the next try."""
+    async def yield_once(seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(offsite, "_sleep", yield_once)
+
+
 async def test_hey_auri_is_added_to_the_automatic_locations_once(hass: HomeAssistant, world, manager) -> None:
     assert manager.config.data.create_backup.agent_ids == []
+    assert await offsite.async_offer_offsite(hass) is False  # not before the account's switch is heard
+    assert manager.config.data.create_backup.agent_ids == []
 
+    await _switch_heard(hass, True)
     assert await offsite.async_offer_offsite(hass) is True
     assert manager.config.data.create_backup.agent_ids == [offsite.OFFSITE_AGENT_ID]
 
     # Someone takes it off; after a restart it stays off.
     manager.config.update(create_backup={"agent_ids": ["backup.local"]})
-    hass.data.pop(offsite._DATA_OFFERED_ONCE)
+    hass.data.pop(offsite._DATA_STATE)
     assert await offsite.async_offer_offsite(hass) is True
     assert manager.config.data.create_backup.agent_ids == ["backup.local"]
 
 
 async def test_nothing_is_added_before_the_location_is_loaded(hass: HomeAssistant, world) -> None:
+    await _switch_heard(hass, True)
     assert await offsite.async_offer_offsite(hass) is False  # no backup integration yet
+
+
+# ── The owner's cloud copy switch ────────────────────────────────────────────
+
+
+async def test_switched_off_the_backups_stay_at_home(hass: HomeAssistant, world, manager) -> None:
+    await _switch_heard(hass, True)
+    manager.config.update(create_backup={"agent_ids": ["backup.local", offsite.OFFSITE_AGENT_ID]})
+
+    await _turned(hass, False)
+
+    assert manager.config.data.create_backup.agent_ids == ["backup.local"]
+    assert offsite.OFFSITE_AGENT_ID not in manager.backup_agents
+    assert await offsite.async_get_backup_agents(hass) == []
+    assert _unavailable_issue(hass) is None  # it left the automatic backups before it went
+    assert offsite.backup_summary(hass)["backup_offsite"] is None  # not offered, so nothing to flag
+    assert await offsite.async_offer_offsite(hass) is True  # the hourly check leaves it out
+    assert manager.config.data.create_backup.agent_ids == ["backup.local"]
+
+
+async def test_switched_off_when_it_was_the_only_location_the_hubs_disk_takes_its_place(
+    hass: HomeAssistant, world, manager
+) -> None:
+    await _switch_heard(hass, True)
+    manager.config.update(create_backup={"agent_ids": [offsite.OFFSITE_AGENT_ID]})
+
+    await _turned(hass, False)
+
+    assert manager.config.data.create_backup.agent_ids == ["backup.local"]
+
+
+async def test_switched_back_on_hey_auri_returns_even_after_being_taken_off_by_hand(
+    hass: HomeAssistant, world, manager, reloads
+) -> None:
+    await _switch_heard(hass, True)
+    assert await offsite.async_offer_offsite(hass) is True
+    manager.config.update(create_backup={"agent_ids": ["backup.local"]})  # taken off by hand: that sticks...
+    assert await offsite.async_offer_offsite(hass) is True
+    assert manager.config.data.create_backup.agent_ids == ["backup.local"]
+
+    await _turned(hass, False)
+    await _turned(hass, True)  # ...until the owner turns the cloud copy off and on again
+
+    assert offsite.OFFSITE_AGENT_ID in manager.backup_agents
+    assert manager.config.data.create_backup.agent_ids == ["backup.local", offsite.OFFSITE_AGENT_ID]
+    assert _unavailable_issue(hass) is None
+    assert offsite.backup_summary(hass)["backup_offsite"] is True
+
+
+async def test_a_new_hub_gets_hey_auri_once_the_owner_turns_it_on(hass: HomeAssistant, world, manager, reloads) -> None:
+    # New accounts start with the cloud copy off: nothing is added, and the location goes away.
+    assert await offsite.async_offer_offsite(hass) is False
+    await _turned(hass, False)
+    assert manager.config.data.create_backup.agent_ids == []
+    assert offsite.OFFSITE_AGENT_ID not in manager.backup_agents
+
+    await _turned(hass, True)  # turned on at setup
+
+    assert manager.config.data.create_backup.agent_ids == [offsite.OFFSITE_AGENT_ID]
+
+
+async def test_an_existing_hub_hearing_the_switch_for_the_first_time_keeps_its_choice(
+    hass: HomeAssistant, world, manager, reloads
+) -> None:
+    # Added before the switch existed, then taken off by hand.
+    state = await offsite.async_load_offsite(hass)
+    state["saved"]["added_at"] = "2026-11-24T05:00:00+00:00"
+    manager.config.update(create_backup={"agent_ids": ["backup.local"]})
+
+    await _turned(hass, True)  # accounts from before the switch are on
+
+    assert offsite.cloud_copy(hass) is True
+    assert manager.config.data.create_backup.agent_ids == ["backup.local"]
+
+
+async def test_the_switch_is_remembered_across_restarts(hass: HomeAssistant, world, manager) -> None:
+    await _turned(hass, False)
+    hass.data.pop(offsite._DATA_STATE)  # a restart
+
+    await offsite.async_load_offsite(hass)
+
+    assert offsite.cloud_copy(hass) is False
+    assert await offsite.async_get_backup_agents(hass) == []
+
+
+async def test_only_a_change_is_followed(hass: HomeAssistant, world, monkeypatch) -> None:
+    followed: list[bool] = []
+
+    async def follow(hass: HomeAssistant, enabled: bool) -> None:
+        followed.append(enabled)
+
+    monkeypatch.setattr(offsite, "async_follow_cloud_copy", follow)
+    await _switch_heard(hass, True)
+
+    offsite.note_cloud_copy(hass, True)  # every answer carries it
+    offsite.note_cloud_copy(hass, "yes")
+    offsite.note_cloud_copy(hass, False)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert followed == [False]
+
+
+def test_the_switch_comes_with_hey_auris_answers(hass: HomeAssistant) -> None:
+    seen: list[bool] = []
+    client = SaaSClient(hass, endpoint="https://api.example", timeout=5, client_id="c", shared_secret="s")
+    client.on_cloud_copy = seen.append
+
+    client._note_account({"type": "warm", "account_mode": "owner", "cloud_copy": False})  # noqa: SLF001
+    client._note_account({"type": "final", "account_mode": "guest", "cloud_copy": True})  # noqa: SLF001
+    client._note_account({"type": "warm", "account_mode": "owner"})  # noqa: SLF001  (a backend from before the switch)
+    client._note_account({"type": "warm"})  # noqa: SLF001  (nothing about the account)
+    client._note_account(["not", "an", "answer"])  # noqa: SLF001
+
+    assert seen == [False, True, True]
 
 
 async def test_the_summary_has_the_backup_settings_and_a_key_fingerprint(hass: HomeAssistant, world, manager) -> None:
@@ -554,3 +701,17 @@ def test_the_backup_settings_the_client_reads() -> None:
     assert "recurrence" in fields["BackupSchedule"]
     assert {member.value for member in backup_config.ScheduleRecurrence} == {"never", "daily", "custom_days"}
     assert "create_backup" in inspect.signature(backup_config.BackupConfig.update).parameters
+
+
+async def test_the_options_menu_shows_the_switch_and_where_to_change_it(hass: HomeAssistant, world) -> None:
+    from custom_components.hey_auri_client.config_flow import DASHBOARD_URL, _cloud_copy_text
+
+    hass.config.country = "CA"
+    assert "not known yet" in _cloud_copy_text(hass)  # before the hub has heard it
+    await _switch_heard(hass, True)
+    assert "**Cloud copy:** on" in _cloud_copy_text(hass)
+    await _switch_heard(hass, False)
+    text = _cloud_copy_text(hass)
+    assert "**Cloud copy:** off" in text and DASHBOARD_URL in text and "Hub security" in text
+    hass.config.country = "CN"
+    assert "not offered" in _cloud_copy_text(hass)

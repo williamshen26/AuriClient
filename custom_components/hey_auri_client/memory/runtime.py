@@ -13,7 +13,7 @@ this turn".
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 import logging
@@ -49,7 +49,15 @@ from .db import (
     detect_vector_extension,
 )
 from .exam_memory import MAX_EXAM_MEMORIES, ExamMemory, ExamMemorySpace, exam_seeds
-from .guest import STAY_META_KEY, guest_erase_time, guest_memory_enabled, seed_memories, stay_marker, stay_over
+from .guest import (
+    STAY_META_KEY,
+    guest_memory_enabled,
+    next_guest_change,
+    seed_memories,
+    stay_marker,
+    stay_not_started,
+    stay_over,
+)
 from .identity import Speaker, household_persons
 from .legacy import LegacyImportPlan, load_legacy_files, plan_legacy_import
 from .migrations import apply_migrations, drop_schema, reset_schema
@@ -66,6 +74,8 @@ _HEALTH_CHECK_INTERVAL = timedelta(seconds=60)
 # erase or a setup that didn't happen on time (the database was down).
 _GUEST_CHECK_INTERVAL = timedelta(minutes=15)
 _PERSON_SYNC_INTERVAL_SECONDS = 30 * 60
+# The longest an erase waits for what runs before it (before_guest_erase): the erase is a promise to guests.
+_BEFORE_ERASE_TIMEOUT_SECONDS = 150
 _CATCH_UP_DELAY_SECONDS = 300
 _STATE_STORAGE_KEY = f"{DOMAIN}_memory_state"
 _STATE_STORAGE_VERSION = 1
@@ -119,6 +129,8 @@ class MemoryRuntime:
         # Whether guest memory was found switched off since connecting (nothing to remove).
         self._guest_known_off = False
         self.guest_status: dict[str, Any] = {"state": "off"}
+        # Run with a stay's store just before its guest memory is erased (the Home Issues pass, issues.py).
+        self.before_guest_erase: Callable[[MemoryStore, dict[str, Any]], Awaitable[None]] | None = None
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -664,19 +676,20 @@ class MemoryRuntime:
     # ── guest memory ────────────────────────────────────────────────────────
 
     def _schedule_guest_erase(self) -> None:
-        """Erase guest memory when the stay ends, an hour after check-out."""
+        """Open guest memory at the stay's check-in, and erase it when the stay ends, an hour after check-out."""
         if self._erase_unsub is not None:
             self._erase_unsub()
             self._erase_unsub = None
-        erase_at = guest_erase_time(self.entry.options)
-        if erase_at is None or erase_at <= dt_util.now():
+        change_at = next_guest_change(self.entry.options)
+        if change_at is None:
             return
 
-        async def _at_erase_time(_now: datetime) -> None:
+        async def _at_change_time(_now: datetime) -> None:
             self._erase_unsub = None
+            self._schedule_guest_erase()  # the erase, after the check-in
             await self.async_sync_guest_memory()
 
-        self._erase_unsub = async_track_point_in_time(self.hass, _at_erase_time, erase_at)
+        self._erase_unsub = async_track_point_in_time(self.hass, _at_change_time, change_at)
 
     async def _async_guest_check(self, _now: datetime | None = None) -> None:
         """Every 15 minutes: an erase or setup that couldn't happen on time (database down) happens now."""
@@ -687,9 +700,10 @@ class MemoryRuntime:
 
         - switched off: the guest schema is removed;
         - a new stay (booking ID, or check-in without one) or the host's reset:
-          erased and started again from the guest details;
-        - an hour after check-out: erased, and closed until the next stay
-          (MemorySpace.closed: nothing is recalled, kept or learned).
+          erased and started again from the guest details, at its check-in;
+        - an hour after check-out: erased, and closed until the next stay's check-in
+          (MemorySpace.closed: nothing is recalled, kept or learned), even once
+          Guest Settings hold that stay (they do from the last one's erase time).
         The owner's memory is never touched.
         """
         async with self._guest_lock:
@@ -721,16 +735,46 @@ class MemoryRuntime:
                     if same_stay and stay.get("erased_at"):
                         self.guest_status = {"state": "closed", **stay}
                         return None
+                    await self._async_before_erase(store, stay)
+                    await self._async_reset_guest(engine, seed=False, marker={**marker, "erased_at": dt_util.utcnow().isoformat()})
+                    return "erased"
+                if stay_not_started(options):
+                    # Between stays: closed and empty until the check-in.
+                    if stay.get("erased_at") or not stay.get("stay"):
+                        self.guest_status = {"state": "closed", **stay}
+                        return None
+                    if stay.get("stay") != marker["stay"]:
+                        # The last stay was replaced before its erase time: that one is over.
+                        await self._async_before_erase(store, stay)
+                    # Otherwise it holds this stay from before its check-in (opened early by an older version, or
+                    # the check-in moved later): none of that is the guests'.
                     await self._async_reset_guest(engine, seed=False, marker={**marker, "erased_at": dt_util.utcnow().isoformat()})
                     return "erased"
                 if same_stay and not stay.get("erased_at"):
                     self.guest_status = {"state": "on", **stay}
                     return None
+                if stay.get("stay") != marker["stay"]:
+                    # A new stay took over before the last one's erase time: that one is over too.
+                    await self._async_before_erase(store, stay)
                 await self._async_reset_guest(engine, seed=True, marker=marker)
                 return "reset"
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Couldn't update guest memory: %s", err)
                 return None
+
+    async def _async_before_erase(self, store: MemoryStore, stay: dict[str, Any]) -> None:
+        """Run before_guest_erase on the stay's memory, if it still holds one. Never raises, never waits long."""
+        hook = self.before_guest_erase
+        if hook is None or not stay.get("stay") or stay.get("erased_at"):
+            return
+        try:
+            # The last few seconds' turns are still queued (written in batches): they count too.
+            await self.guest.turn_logger.async_flush_now()
+            await asyncio.wait_for(hook(store, dict(stay)), _BEFORE_ERASE_TIMEOUT_SECONDS)
+        except TimeoutError:
+            _LOGGER.warning("What runs before the guests' memory is erased took too long; erasing it now")
+        except Exception:  # noqa: BLE001 (the erase must happen whatever this does)
+            _LOGGER.exception("What runs before the guests' memory is erased failed; erasing it now")
 
     def _attach_guest_blocking(self, engine) -> MemoryStore:
         apply_migrations(engine, app_version=self.app_version, schema=GUEST_MEMORY_SCHEMA)

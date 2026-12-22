@@ -2,8 +2,8 @@
 
 The turn's mode picks the list, as for the calendars (calendars.py): the household's is Home
 Assistant's Shopping list, the guests' the Guest Shopping List. A guest turn only ever reaches the
-guests' list; the household reaches theirs, or the guests' when they name it (`list`). The model's
-entity_id is ignored.
+guests' list; the household reaches theirs, or the guests' or the Home Issues list (issues.py) when
+they name it (`list`). The model's entity_id is ignored.
 """
 from __future__ import annotations
 
@@ -13,10 +13,13 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
-from ...calendars import HOME
+from ...calendars import GUEST, HOME, ISSUES, LIST
 from ...exceptions import ToolExecutionError
+from ...issues import get_issues
 from .calendar_services import get_calendars
 
+# Home issues' key in get_shopping_list's answer (an entity id's place for the lists that are to-dos).
+ISSUES_KEY = "home_issues"
 SHOPPING_LIST_TOOL_NAMES = frozenset({
     "get_shopping_list",
     "add_shopping_list_item",
@@ -46,6 +49,8 @@ class ShoppingListToolService:
         status = [str(item).strip() for item in raw_status if str(item).strip()]
         if not status:
             return {"retry": "status is required and must include at least one value"}
+        if role == ISSUES:
+            return {"success": True, "list": role, ISSUES_KEY: {"items": self._issue_rows(status)}}
 
         try:
             result = await self.hass.services.async_call(
@@ -77,8 +82,13 @@ class ShoppingListToolService:
         item = str(arguments.get("item", "")).strip()
         if not item:
             return {"retry": "item is required"}
+        if role == ISSUES:
+            issues = get_issues(self.hass)
+            if issues is None or issues.add_by_household(item) is None:
+                return {"retry": "item is required: what's wrong, in a few words"}
+            return {"success": True, "list": role}
 
-        try:
+        async def add() -> None:
             await self.hass.services.async_call(
                 domain="todo",
                 service="add_item",
@@ -86,9 +96,21 @@ class ShoppingListToolService:
                 target={"entity_id": entity_id},
                 blocking=True,
             )
-            return {"success": True, "list": role}
+
+        turn_mode = getattr(arguments.get("_turn"), "mode", None)
+        calendars = get_calendars(self.hass)
+        try:
+            if role == GUEST and calendars is not None:
+                # Between stays, what Auri adds for whoever is here goes at the next guests' check-in.
+                await calendars.async_add_between_stays(turn_mode, LIST, add)
+            else:
+                await add()
         except HomeAssistantError as err:
             raise ToolExecutionError(str(err)) from err
+        result: dict[str, Any] = {"success": True, "list": role}
+        if role == GUEST and calendars is not None and (note := calendars.between_stays_note(turn_mode)):
+            result["removed_at_check_in"] = note
+        return result
 
     async def mark_shopping_list_item_complete(
         self,
@@ -102,6 +124,13 @@ class ShoppingListToolService:
         uid = arguments.get("uid")
         if not uid:
             return {"retry": "uid is required for mark_shopping_list_item_complete"}
+        if role == ISSUES:
+            issues = get_issues(self.hass)
+            found = issues.items.by_prefix(str(uid)) if issues is not None else None
+            if found is None:
+                return {"retry": f"Item with uid starting with '{uid}' not found"}
+            issues.items.update(found.id, done=True)
+            return {"success": True, "list": role}
 
         try:
             full_uid = await self._get_full_shopping_list_item_id(str(uid), entity_id)
@@ -128,6 +157,10 @@ class ShoppingListToolService:
         if isinstance(chosen, dict):
             return chosen
         role, entity_id = chosen
+        if role == ISSUES:
+            issues = get_issues(self.hass)
+            removed = await issues.items.async_delete_done() if issues is not None else 0
+            return {"success": True, "list": role, "removed": removed}
 
         try:
             await self.hass.services.async_call(
@@ -150,6 +183,11 @@ class ShoppingListToolService:
                 return {"success": False, "error": "The guests' shopping list isn't ready yet: try again in a moment."}
             return HOME, "todo.shopping_list"
         role = calendars.list_role_for_turn(turn_mode, arguments.get("list"))
+        if role == ISSUES:
+            # Home issues (issues.py): the household's only, never a guest turn's. Kept by the client, not a to-do.
+            if get_issues(self.hass) is None:
+                return {"success": False, "error": "Home issues isn't ready yet: try again in a moment."}
+            return role, ""
         entity_id = calendars.list_for(HOME) if role == HOME else await calendars.async_ensure_list()
         if not entity_id:
             return {"success": False, "error": "The guests' shopping list isn't set up: Hey Auri Client couldn't add it to Home Assistant."}
@@ -172,6 +210,17 @@ class ShoppingListToolService:
             raise ToolExecutionError(f"Item with uid starting with '{uid}' not found")
         except HomeAssistantError as err:
             raise ToolExecutionError(str(err)) from err
+
+    def _issue_rows(self, status: list[str]) -> list[dict[str, Any]]:
+        """Home issues as a to-do list's items: summary, the id's first 8 characters, status and description."""
+        issues = get_issues(self.hass)
+        rows = []
+        for item in issues.items.items() if issues is not None else []:
+            row_status = "completed" if item.done else "needs_action"
+            if row_status in status:
+                rows.append({"summary": item.summary, "uid": item.id[:8], "status": row_status,
+                             "description": item.description})
+        return rows
 
     @staticmethod
     def _iter_todo_items(response: Any) -> list[dict[str, Any]]:

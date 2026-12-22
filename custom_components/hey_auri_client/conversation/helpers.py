@@ -281,11 +281,18 @@ def _filter_entity_attributes(entity_id: str, state_state: str, attributes: Mapp
 
 
 def get_exposed_entities(hass: HomeAssistant) -> list[dict[str, Any]]:
-    """Return the exposed entity snapshot sent to SaaS."""
+    """Return the exposed entity snapshot sent to SaaS.
+
+    Never the Local To-do "Home Issues" of a client before 0.3.0 (issues.py), even if someone exposes it, until it's
+    moved into Home issues: a guest turn must not see it. Home issues itself is never an entity.
+    """
+    from ..issues import issues_entity_id  # noqa: PLC0415
+
+    hidden = issues_entity_id(hass)
     states = [
         state
         for state in hass.states.async_all()
-        if async_should_expose(hass, conversation.DOMAIN, state.entity_id)
+        if state.entity_id != hidden and async_should_expose(hass, conversation.DOMAIN, state.entity_id)
     ]
     entity_registry = er.async_get(hass)
     exposed_entities: list[dict[str, Any]] = []

@@ -96,6 +96,34 @@ class TurnLogger:
             else:
                 self._backoff = 0.0
 
+    async def async_flush_now(self, timeout: float = 5.0) -> None:
+        """Write what's queued now, within timeout (best effort): what reads the archive just before an erase (the
+        Home Issues pass) sees the last few seconds' turns too. What can't be written stays queued."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not self._closed:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            if self._inflight is not None and not self._inflight.done():
+                await asyncio.wait([self._inflight], timeout=remaining)
+                continue
+            if not self._buffer:
+                return
+            if self._task is not None and not self._task.done():
+                self._task.cancel()  # waiting out its batch window: written here instead
+            batch = [self._buffer.popleft() for _ in range(len(self._buffer))]
+            self._inflight = self._hass.async_create_task(self._write(batch))
+            try:
+                await asyncio.wait_for(asyncio.shield(self._inflight), remaining)
+            except Exception:  # noqa: BLE001
+                if not self._inflight.done():
+                    return  # still writing: it finishes on its own
+                if self._inflight.exception() is not None:
+                    self._buffer.extendleft(reversed(batch))
+                    self.async_schedule_flush()
+                return
+
     async def async_clear(self) -> None:
         """Drop every queued and saved row, once a write in progress has finished.
 

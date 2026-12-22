@@ -7,7 +7,10 @@ is home, guest otherwise, so a cleaner between stays never gets owner mode.
 companion app's location). Persons whose login is marked Not a person under
 Who uses each login don't count. In guest mode, the backend also uses it to
 have Auri ask the guests their name (guest_name.py), and to know when they check
-out: most likely the day they fly, and when their alarms end (alarms.py).
+out: most likely the day they fly, and when their alarms end (alarms.py). Before
+the next stay's check-in day nobody here is those guests: the backend gets that
+check-in instead, when alarms set now are cleared. On the check-in day itself
+whoever is here counts as the arriving guests, who may be early.
 """
 from __future__ import annotations
 
@@ -21,16 +24,26 @@ from ..const import CONF_MEMORY_LOGIN_PEOPLE
 from ..memory.guest import CHECK_OUT_GRACE
 from ..memory.identity import LOGIN_NOT_A_PERSON, household_persons
 from .guest_name import name_request
-from .schedule import stay_active, stay_state
+from .schedule import current_stay, stay_active, stay_state
 
 
 def stay_context(hass: HomeAssistant, options: Mapping[str, Any]) -> dict[str, Any]:
     """context.stay: whether a stay is under way, when its guests check out (ISO, the home's time, while they're
-    staying), whether anyone from the household is home, and the guests' name."""
+    staying or on their check-in day), the next guests' check-in (before its day), whether anyone from the
+    household is home, and the guests' name."""
     now, tz = dt_util.now(), dt_util.get_default_time_zone()
     active = stay_active(options, now, tz, CHECK_OUT_GRACE)
-    state, until = stay_state(options, now, tz)
-    check_out = until.astimezone(tz).isoformat() if state == "staying" and until is not None else None
+    phase, until = stay_state(options, now, tz)
+    stay = current_stay(options, tz)
+    check_out: str | None = None
+    next_check_in: str | None = None
+    if phase == "staying" and until is not None:
+        check_out = until.astimezone(tz).isoformat()
+    elif phase == "upcoming" and stay is not None and stay.check_in is not None:
+        if now.astimezone(tz).date() < stay.check_in.astimezone(tz).date():
+            next_check_in = stay.check_in.astimezone(tz).isoformat()
+        elif stay.check_out is not None:
+            check_out = stay.check_out.astimezone(tz).isoformat()
     household_home = False
     # A person whose login someone else uses still counts here: it may be the one their phone is tracked with.
     services = {
@@ -46,6 +59,7 @@ def stay_context(hass: HomeAssistant, options: Mapping[str, Any]) -> dict[str, A
     return {
         "active": active,
         "check_out": check_out,
+        "next_check_in": next_check_in,
         "household_home": household_home,
         **name_request(options, now, tz),
     }

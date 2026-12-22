@@ -16,6 +16,9 @@ decided for it. The "Auri Mode" sensor shows the mode between turns, for the das
 
 The Guest Calendar is emptied once per stay, so every guest starts with a clean calendar: when the
 stay's guest memory is erased (an hour after check-out), or when a new stay takes over before that.
+From then until the next stay's check-in day, whoever talks to Auri in guest mode isn't those guests
+(a cleaner, the household while presence is wrong): what Auri adds to the guests' calendar or list
+then is removed at their check-in. What the household adds in Home Assistant itself stays.
 
 The shopping list follows the same rule. The household keeps Home Assistant's own Shopping list
 (todo.shopping_list); the guests get a Local To-do, the Guest Shopping List, set up and emptied with
@@ -38,9 +41,10 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .bookings.automatic_mode import stay_context
+from .bookings.presence_notice import update_presence_issue
 from .bookings.schedule import stay_state
 from .const import DOMAIN
-from .memory.guest import stay_key, stay_over
+from .memory.guest import before_check_in_day, check_in_words, stay_key, stay_not_started, stay_over
 from .pictures import async_clear_guest_pictures
 
 if TYPE_CHECKING:
@@ -50,6 +54,8 @@ _LOGGER = logging.getLogger(__name__)
 
 HOME = "home"
 GUEST = "guest"
+# The household's list of problems with the home (issues.py): a list a turn may name, owner mode only.
+ISSUES = "issues"
 # Each calendar's name, and the Local Calendar storage key its name gives (Local Calendar's slugify).
 CALENDARS = {HOME: ("Home Calendar", "home_calendar"), GUEST: ("Guest Calendar", "guest_calendar")}
 LOCAL_CALENDAR = "local_calendar"
@@ -71,6 +77,9 @@ _CLEAR_BACK = timedelta(days=5 * 365)
 _CLEAR_AHEAD = timedelta(days=10 * 365)
 # memory.guest.stay_key for a home with no stay set (no booking ID, no check-in).
 NO_STAY = "check_in:"
+# What Auri added between stays, by kind: to the guests' shopping list, or to their calendar.
+LIST = "list"
+CALENDAR = "calendar"
 
 
 def calendar_entity(hass: HomeAssistant, entity_id: str | None) -> Any:
@@ -115,6 +124,8 @@ class AuriCalendars:
         self._check_account = check_account
         self.account_mode: str | None = None  # the account's setting, as the backend last said
         self._marker: dict[str, Any] = {}  # {"stay": the stay the Guest Calendar is for, "cleared": bool}
+        # What Auri added in guest mode before the next stay's check-in day: {"stay": that stay, LIST: [uid], CALENDAR: [uid]}.
+        self._between: dict[str, Any] = {}
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}_calendars_{entry.entry_id}")
         self._listeners: list[Callable[[], None]] = []
         self._unsubs: list[CALLBACK_TYPE] = []
@@ -131,6 +142,7 @@ class AuriCalendars:
         mode = saved.get("account_mode")
         self.account_mode = mode if mode in ACCOUNT_MODES else None
         self._marker = saved.get("marker") if isinstance(saved.get("marker"), dict) else {}
+        self._between = saved.get("between") if isinstance(saved.get("between"), dict) else {}
         self._started = True
         await self.async_ensure(HOME)
         if self._hosting():
@@ -146,6 +158,7 @@ class AuriCalendars:
         )
         await self._async_check_stay()
         self._shown_mode = self.mode()
+        self.update_presence_notice()
         self._notify()
 
     @callback
@@ -159,6 +172,11 @@ class AuriCalendars:
         """Called when the mode or a calendar changes (the Auri Mode sensor)."""
         self._listeners.append(listener)
         return lambda: self._listeners.remove(listener) if listener in self._listeners else None
+
+    @callback
+    def notify_changed(self) -> None:
+        """Something the Auri Mode sensor shows changed outside the calendars."""
+        self._notify()
 
     @callback
     def _notify(self) -> None:
@@ -176,6 +194,8 @@ class AuriCalendars:
         self._save()
         if self._started and self._hosting():
             self.entry.async_create_background_task(self.hass, self.async_ensure(GUEST), "hey_auri_client guest calendar")
+        if self._started:
+            self.update_presence_notice()
         self._changed()
 
     def mode(self) -> str:
@@ -199,8 +219,16 @@ class AuriCalendars:
         return {GUEST} if mode == "guest" else {HOME, GUEST}
 
     def list_role_for_turn(self, turn_mode: str | None, requested: Any = None) -> str:
-        """The shopping list a turn uses: the same rule as the calendars."""
+        """The shopping list a turn uses: the same rule as the calendars. The household may also name the Home
+        Issues list (issues.py); a guest turn never reaches it."""
+        mode = turn_mode if turn_mode in ("owner", "guest") else self.mode()
+        if requested == ISSUES and mode != "guest":
+            return ISSUES
         return self.role_for_turn(turn_mode, requested)
+
+    def hosting(self) -> bool:
+        """Whether the home hosts guests (the Guest Calendar and its list are set up then)."""
+        return self._hosting()
 
     def _hosting(self) -> bool:
         """Whether the home hosts guests: the account is set to guest or Automatic, or a stay is set."""
@@ -305,6 +333,12 @@ class AuriCalendars:
     @callback
     def _presence_changed(self, _event: Event) -> None:
         self._show_mode_if_changed()
+        self.update_presence_notice()  # a phone added to or taken off a person changes its attributes
+
+    @callback
+    def update_presence_notice(self) -> None:
+        """The Repairs notice for a phone tracked on a person whose login is Not a person (Automatic only)."""
+        update_presence_issue(self.hass, self.entry, self.account_mode)
 
     @callback
     def _show_mode_if_changed(self) -> None:
@@ -345,6 +379,84 @@ class AuriCalendars:
             await self._async_clear_guest("the stay ended")
             self._marker["cleared"] = True
             self._save()
+        between = self._between
+        if between and (between.get("stay") != key or not stay_not_started(options)):
+            # At the check-in. (Another stay instead: the guests' calendar and list were emptied with that one.)
+            if between.get("stay") == key:
+                await self._async_remove_between(between)
+            self._between = {}
+            self._save()
+
+    # ── what Auri adds between stays ──────────────────────────────────────────
+
+    def between_stays_note(self, turn_mode: str | None) -> str | None:
+        """For a guest turn before the next stay's check-in day: what to tell the person about what Auri adds for
+        them to the guests' calendar or list (it goes at that check-in). None otherwise."""
+        options = self.entry.options
+        if turn_mode != "guest" or not before_check_in_day(options):
+            return None
+        return (
+            f"No guests are staying now, so this is removed when the next guests' stay starts, at "
+            f"{check_in_words(options)}. Say so."
+        )
+
+    async def async_add_between_stays(self, turn_mode: str | None, kind: str, add: Callable[[], Awaitable[Any]]) -> Any:
+        """Run add (Auri adding to the guests' list or calendar). For a guest turn before the next stay's check-in
+        day, remember what it added, to remove at that check-in."""
+        if turn_mode != "guest" or not before_check_in_day(self.entry.options):
+            return await add()
+        before = await self._async_guest_uids(kind)
+        result = await add()
+        after = await self._async_guest_uids(kind) if before is not None else None
+        added = [uid for uid in after or [] if uid not in before]
+        if added:
+            stay = stay_key(self.entry.options)
+            if self._between.get("stay") != stay:
+                self._between = {"stay": stay}
+            self._between[kind] = list(dict.fromkeys([*self._between.get(kind, []), *added]))
+            self._save()
+        return result
+
+    async def _async_guest_uids(self, kind: str) -> list[str] | None:
+        """The ids of what's on the guests' list or calendar now; None when they can't be read."""
+        try:
+            if kind == LIST:
+                entity = todo_entity(self.hass, self.list_for(GUEST))
+                return None if entity is None else [item.uid for item in entity.todo_items or [] if item.uid]
+            entity = calendar_entity(self.hass, self.entity_for(GUEST))
+            if entity is None:
+                return None
+            now = dt_util.now()
+            events = await entity.async_get_events(self.hass, now - _CLEAR_BACK, now + _CLEAR_AHEAD)
+            return list(dict.fromkeys(event.uid for event in events if event.uid))
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Couldn't read the guests' %s: %s", kind, err)
+            return None
+
+    async def _async_remove_between(self, between: dict[str, Any]) -> None:
+        """Remove, at the check-in, what Auri added to the guests' list and calendar before the check-in day."""
+        removed = {LIST: 0, CALENDAR: 0}
+        try:
+            wanted = set(between.get(LIST) or [])
+            entity = todo_entity(self.hass, self.list_for(GUEST))
+            if wanted and entity is not None:
+                uids = [item.uid for item in entity.todo_items or [] if item.uid in wanted]
+                if uids:
+                    await entity.async_delete_todo_items(uids)
+                    removed[LIST] = len(uids)
+            wanted = set(between.get(CALENDAR) or [])
+            present = await self._async_guest_uids(CALENDAR) if wanted else None
+            entity = calendar_entity(self.hass, self.entity_for(GUEST))
+            for uid in [uid for uid in present or [] if uid in wanted]:
+                await entity.async_delete_event(uid)  # a repeating event's whole series
+                removed[CALENDAR] += 1
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Couldn't remove what was added between stays from the guests' list and calendar: %s", err)
+            return
+        _LOGGER.info(
+            "At check-in, removed what Auri added between stays: %s item(s) from the %s, %s event(s) from the Guest Calendar",
+            removed[LIST], GUEST_LIST[0], removed[CALENDAR],
+        )
 
     async def _async_clear_guest(self, why: str) -> None:
         # The guests' pictures, and the notes that show them, go with their calendar and list.
@@ -379,7 +491,9 @@ class AuriCalendars:
 
     @callback
     def _save(self) -> None:
-        self._store.async_delay_save(lambda: {"account_mode": self.account_mode, "marker": self._marker}, 1)
+        self._store.async_delay_save(
+            lambda: {"account_mode": self.account_mode, "marker": self._marker, "between": self._between}, 1
+        )
 
 
 @callback

@@ -39,7 +39,7 @@
     "step": {
       "init": {
         "title": "Hey Auri Client options",
-        "description": "Choose which settings group to edit.",
+        "description": "Choose which settings group to edit.{cloud_copy}",
         "menu_options": {
           "general": "General",
           "guest": "Guest",
@@ -86,7 +86,7 @@
           "guest_phone_number": "Only US/Canada numbers are supported. Use +1 format (for example, +16045551234) or a 10-digit local number (for example, 6045551234).",
           "property_knowledge": "Where non-IoT items are and how to use them. Example: Extra towels are in the hallway linen closet on the second shelf. Used towels should be placed in the laundry basket in the bathroom before checkout.",
           "local_recommendations": "What is around the house. Example: For coffee, the host recommends Corner Bean Cafe on West 4th Avenue. It is a cozy local coffee shop that is good for morning coffee, pastries, and a quick breakfast before heading out. It is usually quieter before 9 AM.",
-          "guest_memory_enabled": "In guest mode, Auri remembers what guests tell it and learns from their conversations each night, for this stay only. It's kept apart from your own memory, in your PostgreSQL database (Memory must be set up). Erased an hour after check-out (then closed until the next booking), and started again for each new booking ID (or new check-in when there's no booking ID).",
+          "guest_memory_enabled": "In guest mode, Auri remembers what guests tell it and learns from their conversations each night, for this stay only. It's kept apart from your own memory, in your PostgreSQL database (Memory must be set up). It starts at the guests' check-in, fresh for each new booking ID (or new check-in when there's no booking ID), and is erased an hour after check-out. Between stays it's closed: nothing said to Auri in guest mode is kept.",
           "reset_guest_memory": "Erase all guest memory now and start again from the guest name, guest count, check-in and check-out, and notes above."
         }
       },
@@ -170,6 +170,21 @@
         "abort": {
           "not_set_up": "Hey Auri Client isn't set up anymore.",
           "answered": "Who uses each login has been answered already."
+        }
+      }
+    },
+    "tracked_not_a_person": {
+      "title": "Auri ignores a phone when deciding who's home",
+      "fix_flow": {
+        "step": {
+          "who": {
+            "title": "Whose phone is this?",
+            "description": "Hey Auri is set to Automatic, so Auri switches to owner mode only while someone from the household is home. These people have phones tracked but their login is marked Not a person under Who uses each login, so their phones don't count: {persons}.\n\nIf a household member's phone app signs in with that login, choose them, and the phone counts as theirs. Choose its own person if it's a household member of its own. Choose Not a person only if the tracked device isn't anyone's phone. Nothing changes in Home Assistant."
+          }
+        },
+        "abort": {
+          "not_set_up": "Hey Auri Client isn't set up anymore.",
+          "answered": "This has been answered already."
         }
       }
     },

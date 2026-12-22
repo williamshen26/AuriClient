@@ -69,6 +69,21 @@ def test_a_stay_ends_an_hour_after_check_out():
     assert guest.parse_stay_time("not a date") is None
 
 
+def test_guest_memory_is_closed_between_stays_until_the_check_in():
+    # Guest Settings hold the next booking from the last one's erase time: closed until its guests check in.
+    assert guest.stay_not_started(OPTIONS, datetime(2026, 10, 20, 14, 59, tzinfo=VANCOUVER))
+    assert guest.guest_memory_closed(OPTIONS, datetime(2026, 10, 16, 10, 26, tzinfo=VANCOUVER))
+    assert not guest.guest_memory_closed(OPTIONS, datetime(2026, 10, 20, 15, tzinfo=VANCOUVER))
+    assert not guest.guest_memory_closed(OPTIONS, datetime(2026, 10, 25, 11, 59, tzinfo=VANCOUVER))
+    assert guest.guest_memory_closed(OPTIONS, datetime(2026, 10, 25, 12, tzinfo=VANCOUVER))
+    # Without a check-in (Guest Settings typed in without times), it's open until the erase time.
+    assert not guest.guest_memory_closed({**OPTIONS, "check_in": ""}, datetime(2026, 10, 16, tzinfo=VANCOUVER))
+    # It next changes at the check-in, then at the erase time, then never.
+    assert guest.next_guest_change(OPTIONS, datetime(2026, 10, 16, tzinfo=VANCOUVER)) == datetime(2026, 10, 20, 15, tzinfo=VANCOUVER)
+    assert guest.next_guest_change(OPTIONS, datetime(2026, 10, 20, 15, tzinfo=VANCOUVER)) == datetime(2026, 10, 25, 12, tzinfo=VANCOUVER)
+    assert guest.next_guest_change(OPTIONS, datetime(2026, 10, 25, 12, tzinfo=VANCOUVER)) is None
+
+
 def test_a_stay_is_its_booking_id_or_else_its_check_in():
     assert guest.stay_key(OPTIONS) == "booking:B-1"
     assert guest.stay_key({**OPTIONS, "booking_id": " "}) == "check_in:2026-10-20 15:00:00"

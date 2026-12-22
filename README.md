@@ -23,7 +23,7 @@ The integration adds three things to Home Assistant:
 - **Personalities**: Auri, Tovi, Glen or Brigg, chosen on your dashboard at hey-auri.com.
 - **Quick confirmations**: simple device commands get an immediate spoken "OK" instead of waiting for a full reply.
 - **Hands-free follow-ups**: when Auri expects an answer, such as a question or the next step of a recipe, it keeps listening, so you don't repeat the wake word. See [Keeping the mic open](#keeping-the-mic-open).
-- **Off-site backups**: a **Hey Auri** backup location in Home Assistant, kept in Canada, so a hub that fails can be restored on a new one. See [Off-site backups](#off-site-backups-the-hey-auri-location).
+- **Off-site backups**, if you want them: a **Hey Auri** backup location in Home Assistant, kept in Canada, so a hub that fails can be restored on a new one. Your choice on your dashboard at hey-auri.com. See [Off-site backups](#off-site-backups-the-hey-auri-location).
 
 ## Requirements
 
@@ -88,7 +88,7 @@ Choose the mode on your dashboard at hey-auri.com:
   - **your bookings**, from a [booking calendar link](#bookings-from-your-calendar) or typed into the Guest options;
   - **at least one household member's phone sharing its location with Home Assistant**, for example through the Home Assistant companion app, so the household member's person shows as home.
 
-  Without a tracked phone, Auri stays in guest mode between bookings. A person whose login is marked **Not a person** under **Who uses each login** doesn't count. A home that's only ever rented out doesn't need Automatic: keep it on Guest.
+  Without a tracked phone, Auri stays in guest mode between bookings. A person whose login is marked **Not a person** under **Who uses each login** doesn't count. If such a person has a phone tracked (say your phone app signs in as Admin), a Repairs notice asks who uses that login, so your phone counts as yours. A home that's only ever rented out doesn't need Automatic: keep it on Guest.
 
 ### Bookings from your calendar
 
@@ -127,6 +127,40 @@ Airbnb's calendar doesn't include the guest's name. When **Guest name** in the G
 - **Not asked:** in owner mode, and in conversations an automation starts.
 
 It works the same for bookings you type in: leave **Guest name** empty.
+
+### Home issues, and problems guests report
+
+**Home issues** is the list of what needs fixing in your home, with photos and videos. It's a page in Home Assistant's sidebar, **Home issues**, for administrators only: Home Assistant hides it from every other login, a guest tablet's included. Hey Auri Client keeps the list itself, so it isn't a to-do list in Home Assistant's To-do panel, and Assist never sees it. It's never emptied between stays: mark things fixed as you fix them.
+
+- **On the page:** open problems first, each with its room, who reported it and when, and its photos and videos; fixed ones folded underneath. Add a problem yourself, change one, add a note, mark it fixed or reopen it, or delete it.
+- **Photos and videos:** add them from your phone's camera or gallery (or drag them in on a computer).
+  - **Photos** are shrunk to at most 2,048 pixels across and saved without their location or camera details, under `/config/hey_auri_client/issues`, which is in your backups.
+  - **Videos** are sent in pieces and re-encoded on the hub so they play in every browser, at most 1,280 pixels across and one minute long (a longer one is cut, and the page says so). They're kept in your media folder (`/media/hey_auri/issues`), which our hubs leave out of backups, like walkthrough videos.
+  - **Kept with the problem,** also once it's fixed (evidence for a damage claim), until you delete it.
+- **On the Home dashboard:** a Home issues card shows what's open to administrators, and nothing to anyone else or in guest mode. Tap a problem to open it.
+- **Ask Auri** in owner mode: "what did the guests report?", "add the squeaky door to the issues list", "the shower is fixed".
+
+When guests tell Auri something in the home is broken, not working, missing or damaged ("the TV won't turn on", "the shower keeps dripping", "we broke a glass"), it goes on Home issues:
+
+- **During the stay:** Auri helps first (is the TV on the right input?). If it's still a problem, Auri adds it to the list, with any photos the guest sent of it in the Hey Auri chat, and tells the guest it'll pass it on to the host. Those photos stay with the problem after the stay's other pictures are erased. Urgent problems (a leak, no heat or hot water, a door that won't lock, no power, anything unsafe) reach your phones at once.
+- **At check-out:** from 6 pm the evening before check-out, the first time a guest talks with Auri, Auri asks once: "Before you go, was anything broken or not working I should pass on to the host?" (instead of their name, if it hadn't asked that yet). Not in conversations an automation starts.
+- **Between stays:** before the next guests' check-in, whoever talks to Auri in guest mode isn't those guests (a cleaner, say, or you while Automatic mode thinks nobody's home). A problem they report says "Reported between stays, before the Dec 23–27 stay", isn't in that stay's notification and isn't blamed on its guests, and every one reaches your phones at once, while there's still time to fix it before they arrive.
+- **After the stay:** with [guest memory](#guest-memory) on, just before the stay's guest memory is erased, Hey Auri reads the stay's conversations once and adds problems the guests mentioned but didn't report ("the dishwasher didn't clean anything"). If a problem from an earlier stay comes up again, its item says so. Then your phones get one notification with what the stay added; nothing when it added nothing.
+- **What an item says:** the problem in a few words in your home's language (Home Assistant's), whatever language the guest spoke, and in its notes the room, whether the guests reported it during the stay, at check-out or only mentioned it, and the stay's dates and booking code. Never quotes or anything else from the guests' conversations.
+- **Only your household:** Auri never shows the list to guests and never tells them what's on it, even when they report something that's already there.
+- **From an earlier test version:** a hub that had the Local To-do "Home Issues" (before 0.3.0) gets its items moved into Home issues once, and that to-do list removed.
+- **Notifications** go to the phones with the Home Assistant app (but Auri support's, and those on a login marked **Shared** under **Who uses each login**), and appear under Home Assistant's notifications. With no phone, they go to your `notify.notify` if you have one.
+
+#### Fix for me
+
+Hey Auri can get problems on Home issues fixed for you. On the page, press **Fix for me**, tick the problems (or press **Fix for me** on one problem), and check what Hey Auri gets before you send it:
+
+- **What's sent:** each problem's words, room and details, and the photos and videos you leave in (tap one to leave it out). Not who reported it or when: guests, stays and booking codes stay on your hub.
+- **How the repair company reaches you:** your name, a phone or an email, and the home's address. The page fills them in from last time.
+- **What happens next:** Hey Auri's staff choose a repair company and email it the problems, with a link to a page showing the photos and videos. The company contacts you to quote and book a time. The quote, the work and payment are between you and the company.
+- **Statuses** on each problem, and in the page's **Repairs** tab: waiting for Hey Auri, sent to a company (with its name and phone), booked (with the date), being fixed, fixed, or cancelled, with each change and who made it. Your phones hear every change Hey Auri or the company makes. When the company says it's done, the problem is marked fixed.
+- **Your buttons:** **Cancel the repair** until it's booked, **It's fixed** once it's under way, and **Reopen the repair** after it's fixed or cancelled. A problem being fixed can't be deleted.
+- **Kept by Hey Auri:** the request for two years; its photos and videos until staff close it, and 120 days at most. See the [privacy policy](https://hey-auri.com/privacy.html).
 
 ## Options
 
@@ -276,8 +310,8 @@ When you rent your home out, guests can have a memory of their own. Turn on **Le
 - Guests never get your memories, and you never get theirs: each mode only uses its own.
 - It starts with the guest details from the Guest options: the guest's name, the number of guests, check-in and check-out, and your notes (a line that looks like a password or code is left out). Property information such as Wi-Fi or house rules isn't copied; Auri reads it from the Guest options when asked.
 - As in yours, what guests ask Auri to remember, and the guest details it starts with, are compared once, the night after, with what it already knows, so a fact kept twice in other words is kept once.
-- It's erased completely an hour after check-out, so guests who leave a little late can still use it. From then until you save the next booking, it's closed: Auri remembers nothing for guests and keeps nothing they say. If the database can't be reached at that moment, the erase happens at the next check, within 15 minutes of it coming back.
-- It starts again from the guest details when a new booking ID is saved (or a new check-in, if you don't use booking IDs). With a [booking calendar link](#bookings-from-your-calendar), that happens by itself an hour after each check-out. If you type bookings in, enter each one after the previous guests have left. To start again yourself, tick **Reset guest memory** and save; after a stay has ended this erases it but doesn't reopen it. Turning guest memory off erases it too.
+- It's erased completely an hour after check-out, so guests who leave a little late can still use it. From then until the next guests' check-in, it's closed: Auri remembers nothing in guest mode and keeps nothing said to it, even once the next booking is in the Guest options. Whoever talks to Auri between stays (a cleaner, or you while Automatic mode thinks nobody's home) isn't those guests. If the database can't be reached at that moment, the erase happens at the next check, within 15 minutes of it coming back.
+- It starts again from the guest details at the check-in of a new booking ID (or a new check-in, if you don't use booking IDs). Guests who arrive early are remembered from their check-in time. With a [booking calendar link](#bookings-from-your-calendar), the next booking is entered by itself an hour after each check-out. If you type bookings in, enter each one after the previous guests have left. To start again yourself, tick **Reset guest memory** and save; between stays this erases it but doesn't reopen it. Turning guest memory off erases it too.
 - Guests don't sign in. When the Guest options are for a single guest whose name Auri knows (yours, or the one the guest gave), what they say about themselves is saved for them; with more, Auri asks who it's for, once per conversation.
 - Plans guests ask Auri to remember ("we have a dinner reservation Friday at 7") stay in guest memory and aren't added to your calendar, unless a guest asks for a calendar event.
 - It's never copied to Obsidian.
@@ -356,7 +390,7 @@ A hub where these two were made by hand (before 0.2.24) has them replaced by the
 
 It uses three custom cards, **Auri Sticky Note Card**, **auto-entities** and **timer-bar-card**, and the client includes all three, so there's nothing else to install (auto-entities and timer-bar-card are their projects' own releases; their licences are in `custom_components/hey_auri_client/www/THIRD_PARTY_LICENSES.md`). The source is in `dashboard/` in this repository; see its README to change and rebuild it, and for hubs that still have the cards as dashboard resources.
 
-The calendar, the shopping list and the alarms on the dashboard follow the mode (see [Calendars and the shopping list](#calendars-and-the-shopping-list)): the guests' while Auri is in guest mode, the household's otherwise.
+The calendar, the shopping list and the alarms on the dashboard follow the mode (see [Calendars and the shopping list](#calendars-and-the-shopping-list)): the guests' while Auri is in guest mode, the household's otherwise. The Home issues card (see [Home issues, and problems guests report](#home-issues-and-problems-guests-report)) shows only while Auri isn't in guest mode, and only to administrators.
 
 ## Calendars and the shopping list
 
@@ -381,14 +415,14 @@ The **Auri Mode** sensor (`sensor.auri_mode`) shows the mode between turns: `own
 
 For an event that repeats, Auri asks whether you mean only that one, that one and the ones after it, or all of them. All-day events work too.
 
-**The Guest Calendar is emptied after each stay,** so every guest starts with a clean calendar: when the stay's guest memory is erased (an hour after check-out), or when a new booking replaces a stay before then. Everything on it goes, including what the household added for those guests. What the household puts there before a booking arrives stays until that stay ends. Keep the house's own events, such as cleaning days, on the Home Calendar.
+**The Guest Calendar is emptied after each stay,** so every guest starts with a clean calendar: when the stay's guest memory is erased (an hour after check-out), or when a new booking replaces a stay before then. Everything on it goes, including what the household added for those guests. What the household puts there before a booking arrives stays until that stay ends. But what Auri adds in guest mode between stays, before the next guests' check-in day (for a cleaner, say, or for you while Automatic mode thinks nobody's home), is removed at their check-in, and Auri says so when it adds it. Keep the house's own events, such as cleaning days, on the Home Calendar.
 
 **The shopping list follows the same rule.** The household keeps Home Assistant's own Shopping list (`todo.shopping_list`). Guests get a **Guest Shopping List**, a Local To-do that Auri sets up together with the Guest Calendar:
 - **In guest mode,** Auri reads and changes only the guests' list.
-- **In owner mode,** the household's list, or the guests' when you name it ("put towels on the guests' shopping list").
-- **It's emptied with the Guest Calendar,** an hour after check-out.
+- **In owner mode,** the household's list, or the guests' when you name it ("put towels on the guests' shopping list"), or Home issues ("what did the guests report?").
+- **It's emptied with the Guest Calendar,** an hour after check-out. What Auri adds to it in guest mode before the next guests' check-in day goes at their check-in, as for the calendar.
 
-The Home dashboard's shopping list switches with the mode, as the calendar does. The Auri Mode sensor's attributes include both lists.
+The Home dashboard's shopping list switches with the mode, as the calendar does. The Auri Mode sensor's attributes include both lists, and the Home issues page's address (`issues_panel`).
 
 ## Timers, alarms and sticky notes
 
@@ -419,7 +453,7 @@ Alarms use Home Assistant's time zone and survive restarts. An alarm that falls 
 
 The ring plays at the satellite's volume: a satellite turned down to 0, or whose media player is muted, rings silently. Its microphone Mute switch doesn't silence the ring, but voice can't stop it then (the button still can).
 
-**Guests** can set alarms too. They see only the alarms set during their stay, and those are removed at check-out. The household's own alarms don't ring while Auri is in guest mode, so guests aren't woken by them: a repeating alarm rings again on its next day in owner mode, and a one-time alarm whose time passes during the stay is removed. Its switch's `paused` attribute is `true` meanwhile. The Home dashboard shows guests only their alarms, and the household only theirs.
+**Guests** can set alarms too. They see only the alarms set during their stay, and those are removed at check-out. An alarm set in guest mode between stays, before the next guests' check-in day (by a cleaner, say, or by you while Automatic mode thinks nobody's home), is removed at their check-in, so it never rings for them; Auri says so when it's set. One set on the check-in day itself counts as the arriving guests', who may be early. The household's own alarms don't ring while Auri is in guest mode, so guests aren't woken by them: a repeating alarm rings again on its next day in owner mode, and a one-time alarm whose time passes during the stay is removed. Its switch's `paused` attribute is `true` meanwhile. The Home dashboard shows guests only their alarms, and the household only theirs.
 
 To do something when an alarm goes off, such as turning on the bedroom lights, use the `hey_auri_client.alarm_ringing` event (see [Events](#events)).
 
@@ -464,12 +498,16 @@ Every other account, including one that set up Home Assistant itself, gets no ve
 
 ## Off-site backups (the Hey Auri location)
 
-Hey Auri Client adds **Hey Auri** to the backup locations under **Settings → System → Backups**. A backup kept only on the hub is lost with the hub; one in the Hey Auri location can be restored on a new hub.
+With **Cloud copy** on, Hey Auri Client adds **Hey Auri** to the backup locations under **Settings → System → Backups**. A backup kept only on the hub is lost with the hub; one in the Hey Auri location can be restored on a new hub.
 
+- **Your choice**: **Also keep a copy in Hey Auri's cloud (Canada)** under **Hub security** on your dashboard at hey-auri.com. New accounts start with it off: your backups stay on the hub. Hey Auri tells the hub with each answer, and the hub checks every 5 minutes, so a change reaches it within minutes.
+  - **Off**: Hey Auri leaves your automatic backup locations and isn't offered. If it was the only one, the hub's own disk takes its place, so the backups go on at home. Copies already in Hey Auri's cloud stay there: turn Cloud copy back on to see or delete them.
+  - **On**: Hey Auri is offered and added to your automatic backup locations, also after you turn it off and on again.
+  - **In Home Assistant**: the first screen of Hey Auri Client's settings (**Settings → Devices & services → Hey Auri Client → Configure**) shows whether Cloud copy is on, with a link to the dashboard. It's changed only on the dashboard, by the account owner.
 - **What's stored**: the backup exactly as Home Assistant made it, encrypted with your backup encryption key. Hey Auri keeps encrypted backups only: with encryption off for the Hey Auri location, the upload is refused.
 - **Where**: Hey Auri's storage in Canada, in a folder of your account's own. The hub uploads straight to it in parts of 100 MB, through short-lived links Hey Auri hands out after checking the hub's signature; the backup doesn't pass through Hey Auri's servers, and the hub holds no storage keys. A part that fails is tried again, up to 5 times.
 - **How many**: as many as your automatic backup settings keep (7 on hubs Auri set up), and at most 10 per account, for backups of up to 10 GB. A deleted backup can be brought back by Auri support for 15 days.
-- **Turned on once**: the first time the location is offered, it's added to your automatic backup locations. If you take it off, it stays off.
+- **Added once**: with Cloud copy on, the location is added to your automatic backup locations the first time it's offered. If you take it off in Home Assistant, it stays off (until you turn Cloud copy off and on again).
 - **Restoring on a new hub**: set up Hey Auri Client with the same account (its client ID and secret are on your dashboard at hey-auri.com), open **Settings → System → Backups**, choose a backup in the Hey Auri location and restore it with your backup encryption key. On hubs Auri set up, Auri support keeps that key.
 - Not offered when Home Assistant's country is mainland China: the backups would leave the country.
 - On update nights, the backup before an update includes the upload. If it isn't done after 45 minutes, nothing is installed that night, and the backup carries on.
@@ -506,7 +544,7 @@ The **Auri Memory** sensor (`sensor.auri_memory`) shows whether memory works: `d
   - the exposed entities' IDs, names, aliases, states, areas and selected attributes;
   - your home's location (latitude and longitude, time zone, country);
   - the current time, the Home Assistant user's name, the language, and which device and area you're speaking from;
-  - whether a booking is under way and when its guests check out, whether anyone from your household is home (yes or no, not who), and whether Auri should ask the guests their name;
+  - whether a booking is under way and when its guests check out, whether anyone from your household is home (yes or no, not who), whether Auri should ask the guests their name or whether anything was broken, and your home's language (for problems guests report);
   - whether the reply will be shown on a screen (Home Assistant's web Assist dialog or the Hey Auri chat), where Auri may add a sticker.
 - **For voice**: your audio, to transcribe it, with the words speech-to-text should expect (the names and other names of your household's people and pets, your guest's name during a stay, "Auri", and the names and aliases of your rooms and of the devices exposed to Auri), and Auri's reply text, to turn it into speech. When a satellite starts listening after a quiet half-minute, two signed requests with nothing in them get the cloud ready while you speak. As soon as you stop speaking, the words heard so far go to the cloud (again as further words arrive) so it can guess which of Auri's skills the request needs, such as lights or timers, and have it ready: the same words the request sends a moment later. The cloud keeps none of it.
 - **Whether the signed-in user is an administrator** (yes or no), so automations are offered only to administrators.
@@ -516,7 +554,7 @@ The **Auri Memory** sensor (`sensor.auri_memory`) shows whether memory works: `d
   - whether Auri support's account is chosen, has two-factor login and is signed in now, and when it last signed in;
   - on homes Auri set up, the version Hey Auri Client should run and whether its automatic update worked;
   - your automatic backups: how often, how many are kept, whether the Hey Auri location is one of them, and a fingerprint of the backup encryption key (it can't be turned back into the key; Auri support uses it to check that each hub has its own key, and that they keep the current one).
-- **Your backups, in the Hey Auri location** (see [Off-site backups](#off-site-backups-the-hey-auri-location)): each backup, encrypted with your key, and Home Assistant's details of it (its name, date, size, version and which apps and folders it includes).
+- **Your backups, in the Hey Auri location**, with Cloud copy on (see [Off-site backups](#off-site-backups-the-hey-auri-location)): each backup, encrypted with your key, and Home Assistant's details of it (its name, date, size, version and which apps and folders it includes).
 - **Once a night**, the question of which Hey Auri Client version to run (a signed request with nothing in it).
 - **When you answer a message from Hey Auri** (see [Messages from Hey Auri](#messages-from-hey-auri)): your choice, your words, and the speaker's name if Auri knows it, kept with your account's email so Auri support can contact you.
 - **When Auri needs it**: the results of the tools it uses, such as your shopping list, your calendar events or the guest instructions you configured.
@@ -526,6 +564,7 @@ The **Auri Memory** sensor (`sensor.auri_memory`) shows whether memory works: `d
   - the text of memories that need a search key (an embedding), such as preferences imported from an earlier version, so the cloud can compute it;
   - once, the text of preferences imported from an earlier version, so the cloud can rate how important and how private each one is;
   - for a message that isn't in English: its text, also to compute a search key, so Home Assistant can look for memories by meaning. With Auri's speech-to-text, this starts as soon as you stop speaking, on the words heard so far, and again as each further word arrives; the key whose words match the final transcript is used, and the others are dropped;
+  - with guest memory on, once after each stay: the stay's conversations and the open items on your Home issues, so the cloud can find problems the guests mentioned (see [Home issues, and problems guests report](#home-issues-and-problems-guests-report)). It returns only the problems and keeps nothing;
   - every night: the day's conversations (with passwords, card numbers and similar removed), the names of the people, pets and subjects Auri knows, and, for each new fact (and each memory saved in conversation or imported), the few stored memories most like it, so the cloud can summarize the day and tell what's new; and each person's or pet's name memory picked up that night, once, with the household's names beside it, so the cloud can tell whether it's one of theirs in another language or a nickname. The cloud returns the summary, the facts and the names that may match, and keeps none of it.
 
 Guest details, timers and notes are stored in Home Assistant, and memories in your own PostgreSQL database. The cloud uses conversation history for about 5 minutes, so that follow-up questions work. After that the history expires and is deleted automatically, usually within a few days. If memory debugging is turned on for your account, the memory notes and profile sent with each message are kept in that history too, and expire with it. See the [Privacy Policy](https://hey-auri.com/privacy.html).
@@ -573,6 +612,7 @@ For a holiday rental, also keep the guests' Wi-Fi apart from Home Assistant and 
 | Saving the Memory options fails | The message says what to fix. Most often pgvector isn't enabled in the database: run `CREATE EXTENSION vector;` in it as an administrator. |
 | **Settings → Repairs** says some logins look like services, not people | Open the notice and check who uses each login. Auri counts each login's person as a household member, so a login that a service or a device uses should be **Not a person**. |
 | **Settings → Repairs** says Auri may know one pet or person under two names | Open the notice. For each pair, choose the same one (and which name to keep) or two. A name in another language or a nickname, said to be a Home Assistant person's, is added to their aliases. See [One name, two spellings](#who-is-speaking). |
+| Automatic stays in guest mode while you're home | Check **Settings → People**: your phone may be tracked on another person, such as Admin, whose login is **Not a person**. Answer the Repairs notice "Auri ignores a phone when deciding who's home", or add the phone to your own person. |
 | Auri counts a service, like MQTT-user, as a household member | Set its login to **Not a person** under **Configure → Who uses each login**. |
 | `sensor.auri_memory` is `unavailable` | Home Assistant can't reach the database. Auri keeps working without memory, holds on to the latest conversation (up to 1,000 messages), and saves it when the database is back. |
 | `sensor.auri_memory` is `error` | Its `error` attribute names the problem, for example `pgvector_missing`, `insufficient_privilege` or `schema_too_new` (the database was set up by a newer version of this integration: update it). |

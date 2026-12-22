@@ -16,6 +16,7 @@ from .custom_services.climate_services import ClimateToolService
 from .custom_services.cover_services import CoverToolService
 from .custom_services.entity_services import EntityToolService
 from .custom_services.guest_services import GuestToolService
+from .custom_services.issue_services import ISSUE_TOOL_NAMES, IssueToolService
 from .custom_services.light_services import LightToolService
 from .custom_services.media_player_services import MediaPlayerToolService
 from .custom_services.picture_services import PictureToolService
@@ -65,6 +66,7 @@ class LocalToolExecutor:
         self.alarm = AlarmToolService(hass)
         self.calendar = CalendarToolService(hass)
         self.picture = PictureToolService(hass, client)
+        self.issue = IssueToolService(hass)
         self._handlers: dict[str, Callable[[dict[str, Any]], Awaitable[Any]]] = {
             # Fallback for hallucinated generic turn_on/turn_off/call_service
             # calls; see EntityToolService._turn_on_off / .call_service for
@@ -116,6 +118,7 @@ class LocalToolExecutor:
             "trash_disposal_instruction": self.guest.trash_disposal_instruction,
             "host_contact_instruction": self.guest.host_contact_instruction,
             "send_host_notification": self.guest.send_host_notification,
+            "report_issue": self.issue.report_issue,
             "property_knowledge": self.guest.property_knowledge,
             "local_recommendations": self.guest.local_recommendations,
             "get_shopping_list": self.shopping_list.get_shopping_list,
@@ -199,6 +202,9 @@ class LocalToolExecutor:
             arguments["_turn"] = turn
         elif function_name in SHOPPING_LIST_TOOL_NAMES:
             # The turn's mode picks the list too: a guest only the Guest Shopping List.
+            arguments["_turn"] = turn
+        elif function_name in ISSUE_TOOL_NAMES:
+            # A guest's report says it's the guests'.
             arguments["_turn"] = turn
         elif function_name in PICTURE_TOOL_NAMES:
             # In the chat or on a note, the household's or a guest's (pictures.py).

@@ -124,20 +124,43 @@ class SaaSClient:
             tts_stream_endpoint.strip() if tts_stream_endpoint else None
         )
         self.metrics_service = metrics_service
-        # Told the account's mode setting (owner, guest or auto) whenever an answer carries it
-        # (calendars.AuriCalendars.note_account_mode).
+        # Told the account's settings whenever a conversation answer carries them: its mode (owner, guest
+        # or auto; calendars.AuriCalendars.note_account_mode), and its cloud copy switch (whether the
+        # hub's backups also go to Hey Auri's off-site location; backup.note_cloud_copy).
         self.on_account_mode: Callable[[str], None] | None = None
+        self.on_cloud_copy: Callable[[bool], None] | None = None
+        # And when the account's repair requests last changed (Fix for me, issue_repairs.py): the hub fetches their
+        # statuses when it moves.
+        self.on_repairs_changed: Callable[[str], None] | None = None
 
-    def _note_account_mode(self, answer: Any) -> None:
-        mode = answer.get("account_mode") if isinstance(answer, dict) else None
+    def _note_account(self, answer: Any) -> None:
+        """The account's settings from a conversation answer. A backend from before the cloud copy switch
+        sends none: off-site backups were on for every account then."""
+        if not isinstance(answer, dict):
+            return
+        mode = answer.get("account_mode")
         if self.on_account_mode is not None and mode in ("owner", "guest", "auto"):
             try:
                 self.on_account_mode(mode)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Couldn't note the account's mode: %s", err)
+        cloud_copy = answer.get("cloud_copy")
+        if not isinstance(cloud_copy, bool) and mode in ("owner", "guest", "auto"):
+            cloud_copy = True
+        if self.on_cloud_copy is not None and isinstance(cloud_copy, bool):
+            try:
+                self.on_cloud_copy(cloud_copy)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Couldn't note the account's cloud copy setting: %s", err)
+        repairs_changed = answer.get("repairs_changed_at")
+        if self.on_repairs_changed is not None and isinstance(repairs_changed, str) and repairs_changed:
+            try:
+                self.on_repairs_changed(repairs_changed)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Couldn't note that the account's repairs changed: %s", err)
 
     async def async_check_account(self) -> None:
-        """Ask the conversation function for the account's mode setting (a warm-up, no turn). Never raises."""
+        """Ask the conversation function for the account's settings (a warm-up, no turn). Never raises."""
         await self._async_warm_function(f"{self.endpoint}/conversation", "/conversation", {"type": "warm_up"})
 
     def _session(self) -> aiohttp.ClientSession:
@@ -189,7 +212,7 @@ class SaaSClient:
                 text = await response.text()
             if path == "/conversation" and response.status < 400:
                 try:
-                    self._note_account_mode(json.loads(text))
+                    self._note_account(json.loads(text))
                 except ValueError:
                     pass
             # Warm now, whatever it answered: an older backend refuses the request, after the
@@ -314,7 +337,7 @@ class SaaSClient:
                     parsed = json.loads(body)
                     success = True
                     if path == "/conversation":
-                        self._note_account_mode(parsed)
+                        self._note_account(parsed)
                     return parsed
                 except json.JSONDecodeError as err:
                     error_type = "json_decode_error"

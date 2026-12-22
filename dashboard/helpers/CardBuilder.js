@@ -80,15 +80,25 @@ export function buildCalendarCards(calendars) {
 
 /**
  * The shopping list card(s), as for the calendars: the Guest Shopping List while the mode sensor says
- * guest, the household's list otherwise (it switches live). Otherwise one card.
- * @param {string|{home: string, guest?: string, modeEntity?: string}} lists - To-do entity ID, or both lists
+ * guest, the household's list otherwise (it switches live). Otherwise one card. The Home issues card (what's
+ * broken, with photos, from Hey Auri Client's www/auri-issues.js) shows only while the mode sensor doesn't say
+ * guest, never to guests; it shows itself only to administrators, and only with open items.
+ * @param {string|{home: string, guest?: string, issues?: string, modeEntity?: string}} lists - To-do entity ID, or the
+ *   lists; issues is the Home issues page's address (the mode sensor's issues_panel)
  * @returns {Object[]} Card configurations
  */
 export function buildTodoCards(lists) {
-    const { home, guest, modeEntity } = typeof lists === "string" ? { home: lists } : lists;
+    const { home, guest, issues, modeEntity } = typeof lists === "string" ? { home: lists } : lists;
     const card = (entity) => ({ type: "todo-list", entity, title: "Shopping list" });
+    const issuesCard = issues && modeEntity
+        ? [{
+            type: "conditional",
+            conditions: [{ condition: "state", entity: modeEntity, state_not: "guest" }],
+            card: { type: "custom:auri-issues-card", panel: issues },
+        }]
+        : [];
     if (!guest || !modeEntity) {
-        return [card(home)];
+        return [card(home), ...issuesCard];
     }
     return [
         {
@@ -101,6 +111,7 @@ export function buildTodoCards(lists) {
             conditions: [{ condition: "state", entity: modeEntity, state_not: "guest" }],
             card: card(home),
         },
+        ...issuesCard,
     ];
 }
 

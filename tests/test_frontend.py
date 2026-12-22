@@ -125,13 +125,26 @@ async def test_the_chat_page_is_in_the_sidebar_for_everyone_with_the_page_files_
     # reach Auri there (plan auri-chat-attachments.md).
     panels: list[dict] = []
     _, added = await _register(monkeypatch, panels)
-    [panel] = panels
+    panel, issues = panels
     [chat] = [url for url in added if urlsplit(url).path.endswith("/auri-chat.js")]
     assert panel["frontend_url_path"] == "hey-auri" and panel["require_admin"] is False
     assert panel["component_name"] == "custom" and panel["sidebar_title"] == "Hey Auri"
     # The page keeps clear of the status bar and the home indicator itself, so Home Assistant doesn't pad it too.
     assert panel["config"]["_panel_custom"] == {"name": "auri-chat-panel", "module_url": chat, "embed_iframe": False,
                                                 "trust_external": False, "handle_safe_area": True}
+    # Home issues (issues_panel.py): administrators only, its page file loaded on every page for the dashboard's card.
+    [page] = [url for url in added if urlsplit(url).path.endswith("/auri-issues.js")]
+    assert (issues["frontend_url_path"], issues["sidebar_title"], issues["require_admin"]) == ("hey-auri-issues", "Home issues", True)
+    assert issues["config"]["_panel_custom"]["name"] == "auri-issues-panel" and issues["config"]["_panel_custom"]["module_url"] == page
+
+
+def test_the_home_issues_page_shows_words_as_text_and_only_to_administrators():
+    source = (WWW / "auri-issues.js").read_text(encoding="utf-8")
+    for name in ("auri-issues-panel", "auri-issues-card"):
+        assert f'if (!customElements.get("{name}"))' in source, name
+    assert "innerHTML" not in source  # what guests and the household wrote, only as text
+    assert "hass?.user?.is_admin" in source  # the card: nothing for anyone else
+    assert "/api/hey_auri_client/issues" in source and "fetchWithAuth" in source
 
 
 def test_the_chat_keeps_the_persons_words_as_text_and_steps_aside_for_an_older_copy():

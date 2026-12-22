@@ -55,6 +55,7 @@ from custom_components.hey_auri_client.memory import exam, logins, mishearings, 
 from custom_components.hey_auri_client.memory.recall import match_subjects  # noqa: E402
 from custom_components.hey_auri_client.memory.api import MemoryApiError  # noqa: E402
 from custom_components.hey_auri_client.memory.db import EXAM_MEMORY_SCHEMA  # noqa: E402
+from custom_components.hey_auri_client.memory.guest import STAY_META_KEY  # noqa: E402
 from custom_components.hey_auri_client.memory.identity import Speaker  # noqa: E402
 from custom_components.hey_auri_client.memory.runtime import MemoryRuntime, MemoryState  # noqa: E402
 from custom_components.hey_auri_client.memory.store import NewMemory  # noqa: E402
@@ -1273,6 +1274,128 @@ async def test_guest_memory_is_erased_an_hour_after_check_out(hass: HomeAssistan
     next_check_out = check_out + timedelta(days=3)
     await _set_guest_options(hass, agent, runtime, booking_id="B-2", guest_name="Tom", check_out=_local(next_check_out))
     assert "Tom booked this stay." in _guest_facts(runtime) and runtime.guest.enabled
+
+
+async def test_guest_memory_stays_closed_until_the_next_guests_check_in(hass: HomeAssistant, memory_setup, freezer) -> None:
+    """Guest Settings hold the next booking from the last one's erase time; its memory opens at its check-in.
+
+    On the user's hub (2026-12-14) it opened 30 seconds after the erase, five days early, and the household's own
+    guest-mode conversations became the next guests' memory."""
+    agent, runtime, client, _ = memory_setup
+    check_out = dt_util.now().replace(microsecond=0) + timedelta(minutes=10)
+    await _set_guest_options(hass, agent, runtime, **{**_GUEST, "check_out": _local(check_out)})
+    seen: list[str] = []
+
+    async def before_erase(store, stay) -> None:
+        seen.append(stay["stay"])
+
+    runtime.before_guest_erase = before_erase
+    freezer.move_to(check_out + timedelta(hours=1, seconds=1))
+    async_fire_time_changed(hass)
+    await _settle(hass)
+    assert seen == ["booking:B-1"] and runtime.status_attributes()["guest_memory"] == "closed"
+
+    # The calendar enters the next booking straight away: still closed, nothing said is kept.
+    check_in = check_out + timedelta(days=4)
+    await _set_guest_options(
+        hass, agent, runtime, booking_id="B-2", guest_name="Tom", check_in=_local(check_in),
+        check_out=_local(check_in + timedelta(days=3)),
+    )
+    assert not runtime.guest.enabled and runtime.status_attributes()["guest_memory"] == "closed"
+    assert _guest_facts(runtime) == set()
+    await _guest_turns(hass, agent, client, "My flight is AC110 on Tuesday", "Remember I parked in spot 9")
+    assert client.payloads[-1]["context"]["memory"]["status"] == "not_configured"
+    assert _db(runtime, "SELECT count(*) AS n FROM auri_guest_memory.chat_messages")[0]["n"] == 0
+
+    # At the check-in the timer opens it, with only the new guests' details.
+    assert runtime._erase_unsub is not None  # noqa: SLF001
+    freezer.move_to(check_in + timedelta(seconds=1))
+    async_fire_time_changed(hass)
+    await _settle(hass)
+    assert runtime.guest.enabled and runtime.status_attributes()["guest_memory"] == "on"
+    assert "Tom booked this stay." in _guest_facts(runtime)
+    assert not any("spot 9" in fact for fact in _guest_facts(runtime))
+    assert seen == ["booking:B-1"]  # nothing to read before an erase that already happened
+    assert runtime._erase_unsub is not None  # noqa: SLF001  (now the erase, an hour after check-out)
+    await _guest_turns(hass, agent, client, "Where's the kettle?")
+    assert _db(runtime, "SELECT content FROM auri_guest_memory.chat_messages WHERE role = 'user'") == [
+        {"content": "Where's the kettle?"}
+    ]
+
+
+async def test_guest_memory_opened_before_its_check_in_is_erased(hass: HomeAssistant, memory_setup, freezer) -> None:
+    """A stay opened early (by 0.2.28 or older): what's in it is from before the guests came, so it's erased, and the
+    Home Issues pass doesn't read it as theirs."""
+    agent, runtime, _, _ = memory_setup
+    check_in = dt_util.now().replace(microsecond=0) + timedelta(days=2)
+    seen: list[str] = []
+
+    async def before_erase(store, stay) -> None:
+        seen.append(stay["stay"])
+
+    runtime.before_guest_erase = before_erase
+    await _set_guest_options(hass, agent, runtime, **{**_GUEST, "check_in": _local(check_in)})
+    await _settle(hass)
+    assert runtime.status_attributes()["guest_memory"] == "closed" and _guest_facts(runtime) == set()
+    # As the old version left it: opened for the stay days early, with the household's words in it.
+    store = runtime.guest.store
+    await hass.async_add_executor_job(store.set_meta, STAY_META_KEY, {"stay": "booking:B-1", "reset_at": ""})
+    await hass.async_add_executor_job(
+        store.insert_memory, NewMemory(kind="fact", content="Will's flight is AC110.", source="chat")
+    )
+    assert "Will's flight is AC110." in _guest_facts(runtime)
+
+    assert await runtime.async_sync_guest_memory() == "erased"
+    assert _guest_facts(runtime) == set() and seen == []
+    assert runtime.status_attributes()["guest_memory"] == "closed"
+    assert await runtime.async_sync_guest_memory() is None  # and stays so until the check-in
+
+    runtime._erase_unsub()  # noqa: SLF001  (the check-in timer: synced by hand here)
+    runtime._erase_unsub = None  # noqa: SLF001
+    freezer.move_to(check_in + timedelta(minutes=1))
+    assert await runtime.async_sync_guest_memory() == "reset"
+    assert "Sarah Lee booked this stay." in _guest_facts(runtime) and "Will's flight is AC110." not in _guest_facts(runtime)
+
+
+async def test_the_stays_conversations_are_read_just_before_they_are_erased(
+    hass: HomeAssistant, memory_setup, freezer
+) -> None:
+    """The Home Issues pass (issues.py) reads the stay's conversations before the erase, once per stay."""
+    agent, runtime, client, _ = memory_setup
+    check_out = dt_util.now().replace(microsecond=0) + timedelta(minutes=10)
+    await _set_guest_options(hass, agent, runtime, **{**_GUEST, "check_out": _local(check_out)})
+    seen: list[tuple[str, list[str], bool]] = []
+
+    async def before_erase(store, stay) -> None:
+        rows = await hass.async_add_executor_job(store.messages_between, check_out - timedelta(days=30), dt_util.utcnow() + timedelta(minutes=1))
+        seen.append((stay["stay"], [row["content"] for row in rows if row["role"] == "user"], runtime._guest_lock.locked()))  # noqa: SLF001
+
+    runtime.before_guest_erase = before_erase
+    await _guest_turns(hass, agent, client, "The shower keeps dripping")
+
+    freezer.move_to(check_out + timedelta(hours=1, seconds=1))
+    async_fire_time_changed(hass)
+    await _settle(hass)
+    assert seen == [("booking:B-1", ["The shower keeps dripping"], True)]
+    assert _db(runtime, "SELECT count(*) AS n FROM auri_guest_memory.chat_messages")[0]["n"] == 0
+
+    # Already erased: the next check doesn't run it again.
+    await runtime.async_sync_guest_memory()
+    assert len(seen) == 1
+
+    # A new booking taking over before the last one's erase time ends that stay too.
+    await _set_guest_options(hass, agent, runtime, booking_id="B-2", check_out=_local(check_out + timedelta(days=3)))
+    await _guest_turns(hass, agent, client, "Where's the kettle?")
+    await _set_guest_options(hass, agent, runtime, booking_id="B-3", check_out=_local(check_out + timedelta(days=6)))
+    assert seen[-1][:2] == ("booking:B-2", ["Where's the kettle?"])
+
+    # It can fail or hang: the erase happens anyway.
+    async def broken(store, stay) -> None:
+        raise RuntimeError("boom")
+
+    runtime.before_guest_erase = broken
+    await _set_guest_options(hass, agent, runtime, booking_id="B-4", check_out=_local(check_out + timedelta(days=9)))
+    assert "Tom booked this stay." not in _guest_facts(runtime) and runtime.guest.enabled
 
 
 async def test_a_missed_guest_erase_happens_at_the_next_check(hass: HomeAssistant, memory_setup, freezer) -> None:

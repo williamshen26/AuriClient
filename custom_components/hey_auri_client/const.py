@@ -233,6 +233,9 @@ DATA_UPDATER = "updater"
 RUNTIME_ALARMS = "auri_alarms"
 # Where AuriCalendars sits in hass.data[DOMAIN]["runtime"], for the calendar tools.
 RUNTIME_CALENDARS = "auri_calendars"
+# The Home Issues list (issues.py): guests' reports of problems with the home, for the household.
+DATA_ISSUES = "issues"
+RUNTIME_ISSUES = "auri_issues"
 
 # The Home Assistant account Auri support signs in with (a user id), set under Auri support in
 # the options. Unset: no account is treated as Auri support's.

@@ -27,7 +27,7 @@ from ..const import CONF_GUEST_COUNT, CONF_STT_LANGUAGE, DEFAULT_STT_LANGUAGE, M
 from .api import MemoryApiError
 from .config import CONF_MEMORY_LOGIN_PEOPLE
 from .db import MemoryDbError
-from .guest import stay_over
+from .guest import guest_memory_closed
 from .identity import AskedOnceCache, Speaker, StatedSpeakerCache, household_persons
 from . import mishearings
 from .recall import (
@@ -153,8 +153,8 @@ class MemorySpace:
 
     @property
     def closed(self) -> bool:
-        """Guest memory after a stay has ended, until the next one: nothing is recalled, kept or learned."""
-        return self.is_guest and stay_over(self.entry.options)
+        """Guest memory after a stay has ended, until the next one's check-in: nothing is recalled, kept or learned."""
+        return self.is_guest and guest_memory_closed(self.entry.options)
 
     @property
     def enabled(self) -> bool:
@@ -164,7 +164,7 @@ class MemorySpace:
     def context_status(self) -> str:
         """What the backend is told: enabled, unavailable or not_configured."""
         if self.runtime.enabled and (self.store is None or self.closed):
-            return "not_configured"  # guest memory switched off, or the stay is over
+            return "not_configured"  # guest memory switched off, or between stays
         return self.runtime.context_status
 
     @property

@@ -158,10 +158,15 @@ function buildCalendarCards(calendars) {
   ];
 }
 function buildTodoCards(lists) {
-  const { home, guest, modeEntity } = typeof lists === "string" ? { home: lists } : lists;
+  const { home, guest, issues, modeEntity } = typeof lists === "string" ? { home: lists } : lists;
   const card = (entity) => ({ type: "todo-list", entity, title: "Shopping list" });
+  const issuesCard = issues && modeEntity ? [{
+    type: "conditional",
+    conditions: [{ condition: "state", entity: modeEntity, state_not: "guest" }],
+    card: { type: "custom:auri-issues-card", panel: issues }
+  }] : [];
   if (!guest || !modeEntity) {
-    return [card(home)];
+    return [card(home), ...issuesCard];
   }
   return [
     {
@@ -173,7 +178,8 @@ function buildTodoCards(lists) {
       type: "conditional",
       conditions: [{ condition: "state", entity: modeEntity, state_not: "guest" }],
       card: card(home)
-    }
+    },
+    ...issuesCard
   ];
 }
 function buildAlarmCards(modeEntity) {
@@ -440,6 +446,7 @@ var AuriHomeDashboardStrategy = class {
     const todoEntity = {
       home: config?.todo_entity ?? mode?.attributes?.home_shopping_list ?? "todo.shopping_list",
       guest: mode?.attributes?.guest_shopping_list ?? null,
+      issues: mode?.attributes?.issues_panel ?? null,
       modeEntity: calendars.modeEntity
     };
     const [areas, floors] = await Promise.all([

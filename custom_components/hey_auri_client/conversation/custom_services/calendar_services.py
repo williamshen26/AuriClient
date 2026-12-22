@@ -21,7 +21,7 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
-from ...calendars import GUEST, AuriCalendars, calendar_entity
+from ...calendars import CALENDAR, GUEST, AuriCalendars, calendar_entity
 from ...const import DOMAIN, RUNTIME_CALENDARS
 
 CALENDAR_TOOL_NAMES = frozenset({"get_calendar_events", "add_calendar_event", "change_calendar_event", "remove_calendar_event"})
@@ -241,12 +241,21 @@ class CalendarToolService:
         if not _supports(entity, "CREATE_EVENT"):
             return {"success": False, "error": "This calendar doesn't let Auri add events."}
         event = _event(title, start, end, arguments.get("event_description"), arguments.get("event_location"), rrule)
+        turn_mode = getattr(arguments.get("_turn"), "mode", None)
+        calendars = get_calendars(self.hass)
         try:
             validated = _validate(event)
-            await entity.async_create_event(**validated)
+            if role == GUEST and calendars is not None:
+                # Between stays, what Auri adds for whoever is here goes at the next guests' check-in.
+                await calendars.async_add_between_stays(turn_mode, CALENDAR, lambda: entity.async_create_event(**validated))
+            else:
+                await entity.async_create_event(**validated)
         except Exception as err:  # noqa: BLE001
             return {"retry": f"The event wasn't added: {err}"}
-        return {"success": True, "calendar": role, "added": self._describe(None, _shown(validated))}
+        result = {"success": True, "calendar": role, "added": self._describe(None, _shown(validated))}
+        if role == GUEST and calendars is not None and (note := calendars.between_stays_note(turn_mode)):
+            result["removed_at_check_in"] = note
+        return result
 
     async def change_calendar_event(self, arguments: dict[str, Any]) -> dict[str, Any]:
         known = self._known_event(arguments)

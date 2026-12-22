@@ -161,6 +161,7 @@ async def test_the_mode_sensor_shows_the_mode_and_both_calendars(hass: HomeAssis
     assert sensor.extra_state_attributes == {
         "account_mode": "guest", "home_calendar": HOME_ENTITY, "guest_calendar": "calendar.guest_calendar",
         "home_shopping_list": "todo.shopping_list", "guest_shopping_list": "todo.guest_shopping_list",
+        "issues_panel": "/hey-auri-issues",  # the Home issues page (issues_panel.py), for its dashboard card
     }
 
 
@@ -215,9 +216,9 @@ def test_the_account_mode_comes_with_the_backends_answers(hass: HomeAssistant) -
     seen: list[str] = []
     client = SaaSClient(hass, endpoint="https://api.example", timeout=5, client_id="c", shared_secret="s")
     client.on_account_mode = seen.append
-    client._note_account_mode({"type": "final", "account_mode": "auto"})  # noqa: SLF001
-    client._note_account_mode({"type": "warm"})  # noqa: SLF001  (an older backend)
-    client._note_account_mode({"account_mode": "vacation"})  # noqa: SLF001
+    client._note_account({"type": "final", "account_mode": "auto"})  # noqa: SLF001
+    client._note_account({"type": "warm"})  # noqa: SLF001  (an older backend)
+    client._note_account({"account_mode": "vacation"})  # noqa: SLF001
     assert seen == ["auto"]
 
 
@@ -363,6 +364,39 @@ async def test_the_guest_calendar_is_emptied_once_per_stay(home) -> None:
     # A stay replaced before it ended: its calendar is emptied at the takeover.
     await home.hosting(**{CONF_BOOKING_ID: "B3", CONF_CHECK_IN: "2026-11-24T15:00:00", CONF_CHECK_OUT: "2026-11-26T11:00:00"})
     assert await titles() == set()
+
+
+async def test_what_auri_adds_between_stays_goes_at_the_next_check_in(home) -> None:
+    """On the user's hub (2026-12-18), a dish sponge put on the guests' list in guest mode between stays was still
+    there for the guests who checked in the next day. What the household adds for them stays."""
+    await home.hosting(**{CONF_BOOKING_ID: "B2", CONF_CHECK_IN: "2026-11-20T15:00:00", CONF_CHECK_OUT: "2026-11-22T11:00:00"})
+
+    async def titles() -> set[str]:
+        return {e["title"] for e in await _read(home, calendar="guest")}
+
+    # Wednesday, before Friday's check-in day: the household plans for the guests; someone in guest mode adds too.
+    await home.shop("add_shopping_list_item", OWNER, item="Welcome wine", list="guest")
+    await home.call("add_calendar_event", OWNER, calendar="guest", **_event("Pool cleaning", "2026-11-21T09:00:00", "2026-11-21T10:00:00"))
+    sponge = await home.shop("add_shopping_list_item", GUEST_TURN, item="Dish sponge")
+    assert "15:00 on Friday 2026-11-20" in sponge["removed_at_check_in"]
+    dentist = await home.call("add_calendar_event", GUEST_TURN, **_event("Dentist", "2026-11-23T09:00:00", "2026-11-23T10:00:00"))
+    assert "15:00 on Friday 2026-11-20" in dentist["removed_at_check_in"]
+
+    # On the check-in day it's the arriving guests', who may be early.
+    home.freezer.move_to("2026-11-20T09:00:00-07:00")
+    coffee = await home.shop("add_shopping_list_item", GUEST_TURN, item="Coffee")
+    assert "removed_at_check_in" not in coffee
+    home.freezer.move_to("2026-11-20T14:59:00-07:00")
+    await home.calendars._async_refresh()  # noqa: SLF001
+    assert await _items(home, GUEST_TURN) == ["Coffee", "Dish sponge", "Welcome wine"]
+    assert await titles() == {"Pool cleaning", "Dentist"}
+
+    # At the check-in only what Auri added before the check-in day goes.
+    home.freezer.move_to("2026-11-20T15:01:00-07:00")
+    await home.calendars._async_refresh()  # noqa: SLF001
+    assert await _items(home, GUEST_TURN) == ["Coffee", "Welcome wine"]
+    assert await titles() == {"Pool cleaning"}
+    assert home.calendars._between == {}  # noqa: SLF001
 
 
 async def test_what_the_household_plans_before_the_first_booking_stays(home) -> None:

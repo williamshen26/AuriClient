@@ -192,6 +192,10 @@ class MemoryApi:
     async def names(self, **fields: Any) -> dict[str, Any]:
         return await self._post("names", fields)
 
+    async def stay_issues(self, **fields: Any) -> dict[str, Any]:
+        """Problems with the home a stay's guests mentioned (issues.py): {"issues": [...], "listed_again": [...]}."""
+        return await self._post("stay-issues", fields)
+
     async def grade(self, items: list[dict[str, str]]) -> dict[str, Any]:
         return await self._post("grade", {"items": items})
 

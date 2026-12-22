@@ -22,7 +22,10 @@ Assistant's time zone. A time that doesn't exist on the night clocks go forward 
 later, and one that happens twice when they go back rings once.
 
 Guests' alarms (set in guest mode) are seen only by guests, and go at check-out or when the stay
-changes. The household's alarms don't ring while Auri is in guest mode (calendars.AuriCalendars.mode):
+changes. One set in guest mode between stays, before the next stay's check-in day, isn't those
+guests' (a cleaner, the household while presence is wrong): it goes at their check-in. On the
+check-in day itself it's theirs, since guests may arrive early.
+The household's alarms don't ring while Auri is in guest mode (calendars.AuriCalendars.mode):
 a repeating one rings again on its next day in owner mode, a one-time one is let go.
 """
 from __future__ import annotations
@@ -45,9 +48,9 @@ from homeassistant.helpers.event import async_track_point_in_utc_time, async_tra
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_CHECK_OUT, DOMAIN, EVENT_ALARM_RINGING
+from .const import CONF_CHECK_IN, CONF_CHECK_OUT, DOMAIN, EVENT_ALARM_RINGING
 from .entities.alarm import AuriAlarmSwitch
-from .memory.guest import parse_stay_time, stay_key
+from .memory.guest import before_check_in_day, parse_stay_time, stay_key, stay_not_started
 from .timers import normalize_name
 
 if TYPE_CHECKING:
@@ -67,6 +70,8 @@ RECENT_RING = timedelta(minutes=30)
 RING_LENGTH = timedelta(minutes=15)
 SNOOZE_MINUTES = 9
 MAX_SNOOZE_MINUTES = 60
+# The stay of a guest alarm set between stays: before the next stay's check-in day (it goes at that check-in).
+BETWEEN_STAYS = "before:"
 # The switch a satellite rings with (the Auri firmware exposes it), to stop a ring still going.
 RING_SWITCH_NAME = "Timer Ringing"
 
@@ -166,6 +171,12 @@ def first_date(at: dtime, now: datetime, tz: tzinfo) -> date:
     """The day a one-time alarm at this time rings: today if the time is still to come, else tomorrow."""
     today = now.astimezone(tz).date()
     return today if at_local(today, at, tz) > now else today + timedelta(days=1)
+
+
+def guest_alarm_stay(options: Any, now: datetime) -> str:
+    """The stay a guest alarm set now belongs to: the held stay's, or before its check-in day, the time between stays."""
+    key = stay_key(options)
+    return BETWEEN_STAYS + key if before_check_in_day(options, now) else key
 
 
 @dataclass
@@ -381,11 +392,15 @@ class AuriAlarms:
     # -- what tools and services use ----------------------------------------------------------
 
     def alarms(self, *, guest: bool = False) -> list[AlarmRecord]:
-        """Alarms by their next ring (ones turned off last). A guest sees only this stay's guest alarms."""
+        """Alarms by their next ring (ones turned off last). A guest sees only this stay's guest alarms (before
+        its check-in, also the ones set between stays)."""
         records = list(self._records.values())
         if guest:
-            stay = stay_key(self.entry.options)
-            records = [record for record in records if record.guest and record.stay == stay]
+            options = self.entry.options
+            stays = {stay_key(options)}
+            if stay_not_started(options, dt_util.utcnow()):
+                stays.add(BETWEEN_STAYS + stay_key(options))
+            records = [record for record in records if record.guest and record.stay in stays]
         return sorted(records, key=lambda record: (record.next_at or _FAR, record.time, record.id))
 
     def satellites(self) -> list[Satellite]:
@@ -507,7 +522,7 @@ class AuriAlarms:
             user_id=user_id,
             language=language or self.hass.config.language or "en",
             guest=guest,
-            stay=stay_key(self.entry.options) if guest else None,
+            stay=guest_alarm_stay(self.entry.options, now) if guest else None,
         )
         self._records[record.id] = record
         self._schedule(record)
@@ -673,7 +688,7 @@ class AuriAlarms:
         now = dt_util.utcnow()
         upcoming = record.next_at if record.enabled else None
         snoozed = record.snooze_until if record.snooze_until and record.snooze_until > now else None
-        return {
+        described = {
             "alarm_id": record.id,
             "name": record.name,
             "time": record.time.strftime("%H:%M"),
@@ -687,6 +702,19 @@ class AuriAlarms:
             "rings_in": self.room_names(record.device_ids),
             "on_this_device": bool(device_id) and device_id in record.device_ids,
         }
+        check_in = parse_stay_time(self.entry.options.get(CONF_CHECK_IN))
+        if (
+            record.guest
+            and (record.stay or "").startswith(BETWEEN_STAYS)
+            and check_in is not None
+            and (record.repeating or upcoming is None or upcoming >= check_in)
+        ):
+            arrival = check_in.astimezone(tz)
+            described["cleared_at_check_in"] = (
+                f"No guests are staying now, so this alarm is cleared when the next guests' stay starts, at "
+                f"{arrival:%H:%M} on {arrival:%A %Y-%m-%d}: it doesn't ring after that. Say so."
+            )
+        return described
 
     def attributes(self, record: AlarmRecord) -> dict[str, Any]:
         """The switch's attributes, for the dashboard: its time, days, room and next ring."""
@@ -824,8 +852,11 @@ class AuriAlarms:
         return record.rang_at is None or now - record.rang_at > RECENT_RING
 
     def _stay_over(self, record: AlarmRecord, now: datetime) -> bool:
-        """A guest alarm whose stay has ended (check-out) or been replaced by another."""
+        """A guest alarm whose stay has ended (check-out) or been replaced by another, or one set between stays
+        once the next stay has begun (check-in)."""
         options = self.entry.options
+        if record.stay == BETWEEN_STAYS + stay_key(options):
+            return not stay_not_started(options, now)
         if record.stay != stay_key(options):
             return True
         check_out = parse_stay_time(options.get(CONF_CHECK_OUT))
