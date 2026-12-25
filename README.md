@@ -501,6 +501,7 @@ Every other account, including one that set up Home Assistant itself, gets no ve
 - Their firmware downloads its own updates from Hey Auri and installs only firmware Hey Auri signed. Each has an **Auri firmware** update in Home Assistant.
 - Hey Auri Client puts the approved firmware on them one at a time: it asks the satellite to check for the version, installs it, and waits until the satellite is back on it (it restarts by itself, in about a minute; Home Assistant doesn't restart).
 - A satellite in a conversation or ringing, or any satellite while an alarm rings within 15 minutes, is left for another night. A satellite stops being tried after 3 failed nights for a version (offline, or the version wasn't there for it). Auri support sees that, and sees satellites whose firmware can only be updated by USB.
+- Only satellites Auri set up count: those with an **Auri firmware** update, and those Auri support flashed (named `auri-voice-<id>` in ESPHome) whose firmware still updates only by USB. Other ESPHome satellites, such as your own ESP32-S3 Box build, are left alone.
 
 ## Off-site backups (the Hey Auri location)
 

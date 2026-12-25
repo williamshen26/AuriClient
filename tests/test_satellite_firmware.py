@@ -41,20 +41,25 @@ def short_waits(monkeypatch):
 class Satellite:
     """An ESPHome voice satellite with an Assist satellite entity and, unless it's USB-only, "Auri firmware"."""
 
-    def __init__(self, fleet: Fleet, name: str, installed: str, *, updates_itself: bool = True) -> None:
+    def __init__(
+        self, fleet: Fleet, name: str, installed: str, *, updates_itself: bool = True, device_name: str | None = None
+    ) -> None:
         self.hass = fleet.hass
+        # Each satellite has its own ESPHome entry; the staff page names it auri-voice-<id>.
+        entry = MockConfigEntry(domain="esphome", data={"device_name": device_name or f"auri-voice-{name}"})
+        entry.add_to_hass(self.hass)
         devices = dr.async_get(self.hass)
         self.device_id = devices.async_get_or_create(
-            config_entry_id=fleet.entry.entry_id, identifiers={("esphome", name)}, name=name
+            config_entry_id=entry.entry_id, identifiers={("esphome", name)}, name=name
         ).id
         registry = er.async_get(self.hass)
         self.satellite = registry.async_get_or_create(
-            "assist_satellite", "esphome", f"{name}-satellite", device_id=self.device_id, config_entry=fleet.entry,
+            "assist_satellite", "esphome", f"{name}-satellite", device_id=self.device_id, config_entry=entry,
             suggested_object_id=name,
         ).entity_id
         self.hass.states.async_set(self.satellite, "idle")
         self.ring = registry.async_get_or_create(
-            "switch", "esphome", f"{name}-switch-timer_ringing", device_id=self.device_id, config_entry=fleet.entry,
+            "switch", "esphome", f"{name}-switch-timer_ringing", device_id=self.device_id, config_entry=entry,
             original_name="Timer Ringing", suggested_object_id=f"{name}_timer_ringing",
         ).entity_id
         self.hass.states.async_set(self.ring, "off")
@@ -64,7 +69,7 @@ class Satellite:
         self.comes_back = True
         if updates_itself:
             self.update = registry.async_get_or_create(
-                "update", "esphome", f"{name}-update-auri_firmware", device_id=self.device_id, config_entry=fleet.entry,
+                "update", "esphome", f"{name}-update-auri_firmware", device_id=self.device_id, config_entry=entry,
                 original_name="Auri firmware", suggested_object_id=f"{name}_auri_firmware",
             ).entity_id
             self.show(latest=installed)
@@ -83,8 +88,6 @@ class Fleet:
 
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
-        self.entry = MockConfigEntry(domain="esphome")
-        self.entry.add_to_hass(hass)
         self.satellites: dict[str, Satellite] = {}
         self.checks: list[str] = []
         self.installs: list[str] = []
@@ -230,6 +233,35 @@ async def test_a_satellite_that_only_updates_by_usb_is_reported(hass: HomeAssist
     assert result["satellites"] == {"assist_satellite.den": "installed", "assist_satellite.office": "no_entity"}
     assert firmware.summary() == {"firmware_status": "no_entity", "firmware_target": "1.1.0", "satellites": 2, "satellites_current": 1}
     assert [s.update_entity_id is None for s in find_satellites(hass)] == [False, True]
+
+
+async def test_only_satellites_hey_auri_set_up_count(hass: HomeAssistant, fleet, firmware) -> None:
+    fleet.add("den")  # on Hey Auri's firmware
+    fleet.add("office", updates_itself=False)  # flashed from the staff page, USB-only so far
+    fleet.add("box", updates_itself=False, device_name="esp32-s3-box-3-d874b4")  # the household's own build
+    fleet.add("kitchen", device_name="home-assistant-voice-0a1fc3")  # an older name, but on Hey Auri's firmware
+    fleet.publish("1.1.0")
+
+    result = await firmware.async_run("1.1.0", never_busy)
+    await hass.async_block_till_done()
+
+    assert result["satellites"] == {
+        "assist_satellite.den": "installed",
+        "assist_satellite.kitchen": "installed",
+        "assist_satellite.office": "no_entity",
+    }
+    assert firmware.summary() == {"firmware_status": "no_entity", "firmware_target": "1.1.0", "satellites": 3, "satellites_current": 2}
+    assert "assist_satellite.box" not in {s.satellite_entity_id for s in find_satellites(hass)}
+
+
+async def test_a_hub_without_hey_auris_satellites_is_current(hass: HomeAssistant, fleet, firmware) -> None:
+    fleet.add("box", updates_itself=False, device_name="esp32-s3-box-3-d874b4")
+
+    result = await firmware.async_run("1.1.0", never_busy)
+
+    assert result == {"result": "done", "version": "1.1.0", "satellites": {}}
+    assert firmware.summary() == {"firmware_status": "current", "firmware_target": "1.1.0", "satellites": 0, "satellites_current": 0}
+    assert fleet.checks == [] and fleet.installs == []
 
 
 async def test_no_approved_firmware_means_off(hass: HomeAssistant, fleet, firmware) -> None:

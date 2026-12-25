@@ -15,8 +15,15 @@ For each satellite, in turn:
   Assistant doesn't restart). Not back on it in 10 minutes counts as a failed night.
 
 A satellite stops being tried after 3 failed nights for a version, and Auri staff see it on their Hubs to
-check list (the security summary's firmware_status). A satellite without the "Auri firmware" entity (its
-firmware updates only by USB, as satellites flashed before this did) is reported as no_entity.
+check list (the security summary's firmware_status). A satellite Hey Auri set up without the "Auri
+firmware" entity (its firmware updates only by USB, as satellites flashed before this did) is reported as
+no_entity.
+
+Only satellites Hey Auri set up count: those with the "Auri firmware" entity, and those flashed from the
+staff page (ESPHome name `auri-voice-<id>`) that still update only by USB. Other ESPHome satellites (an
+ESP32-S3 Box, the household's own builds) are left alone: they never get Hey Auri's firmware, so they'd
+keep the hub on Hubs to check for good. The device model can't tell them apart: a Voice PE on the
+USB-only Auri firmware reports the same board (esp32-s3-devkitc-1) as other ESP32-S3 satellites.
 """
 from __future__ import annotations
 
@@ -40,6 +47,9 @@ _LOGGER = logging.getLogger(__name__)
 FIRMWARE_ENTITY_NAME = "Auri firmware"
 FIRMWARE_ENTITY_SUFFIX = "auri_firmware"
 RING_SWITCH_NAME = "Timer Ringing"
+# The ESPHome name the staff page gives a satellite (AuriPortal StaffSatellites: `name: auri-voice-${id}`),
+# kept by Home Assistant's ESPHome entry as `device_name`.
+SATELLITE_NAME_PREFIX = "auri-voice-"
 FAILED_NIGHTS_BEFORE_GIVING_UP = 3
 # How long a satellite gets to read its manifest after being asked to check.
 CHECK_TIMEOUT = timedelta(seconds=60)
@@ -74,8 +84,14 @@ def _is_ring_switch(entry: er.RegistryEntry) -> bool:
     )
 
 
+def _flashed_by_hey_auri(hass: HomeAssistant, entry: er.RegistryEntry) -> bool:
+    """Whether the staff page named this satellite (its ESPHome entry's `device_name`)."""
+    config = hass.config_entries.async_get_entry(entry.config_entry_id) if entry.config_entry_id else None
+    return config is not None and str(config.data.get("device_name") or "").startswith(SATELLITE_NAME_PREFIX)
+
+
 def find_satellites(hass: HomeAssistant) -> list[SatelliteUpdate]:
-    """Every ESPHome voice satellite on this hub, by its device, with its Auri firmware entity."""
+    """The ESPHome voice satellites Hey Auri set up on this hub, by device, with their Auri firmware entity."""
     registry = er.async_get(hass)
     found: dict[str, SatelliteUpdate] = {}
     for entry in registry.entities.values():
@@ -85,6 +101,8 @@ def find_satellites(hass: HomeAssistant) -> list[SatelliteUpdate]:
             continue
         on_device = er.async_entries_for_device(registry, entry.device_id)
         update = next((item.entity_id for item in on_device if _is_firmware_entity(item)), None)
+        if update is None and not _flashed_by_hey_auri(hass, entry):
+            continue  # not one of Hey Auri's satellites
         ring = next((item.entity_id for item in on_device if _is_ring_switch(item)), None)
         found[entry.device_id] = SatelliteUpdate(entry.device_id, entry.entity_id, update, ring)
     return sorted(found.values(), key=lambda satellite: satellite.satellite_entity_id)
