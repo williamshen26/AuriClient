@@ -28,8 +28,8 @@ from custom_components.hey_auri_client.updates import (  # noqa: E402
 
 RELEASES = "https://github.com/williamshen26/AuriClient/releases/tag/"
 # No satellite firmware approved (the backend below never sends one; test_satellite_firmware.py has the rest).
-FIRMWARE_OFF = {"firmware_status": "off", "firmware_target": None, "satellites": 0, "satellites_current": 0}
-FIRMWARE_NEVER_ASKED = {"firmware_status": None, "firmware_target": None, "satellites": None, "satellites_current": None}
+FIRMWARE_OFF = {"firmware_status": "off", "firmware_target": None, "satellites": 0, "satellites_current": 0, "satellites_offline": 0}
+FIRMWARE_NEVER_ASKED = {"firmware_status": None, "firmware_target": None, "satellites": None, "satellites_current": None, "satellites_offline": None}
 
 
 @pytest.fixture(autouse=True)

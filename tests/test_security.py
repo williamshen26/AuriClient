@@ -215,6 +215,7 @@ async def test_the_summary_has_counts_and_yes_or_no_only(hass: HomeAssistant, tw
         "firmware_target": None,
         "satellites": None,
         "satellites_current": None,
+        "satellites_offline": None,
         "music_link": None,  # no Music Assistant (conversation/music_pairs.py; test_music_pairs.py has the rest)
         "music_pairs": None,
         # No backup integration here (backup.py; test_backup.py has the rest).

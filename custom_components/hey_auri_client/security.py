@@ -180,6 +180,7 @@ async def async_security_summary(
             "firmware_target": None,
             "satellites": None,
             "satellites_current": None,
+            "satellites_offline": None,
         }),
         # Whether Music Assistant's players can be read to pair them with their speakers (conversation/music_pairs.py):
         # "unreadable" after a Home Assistant or Music Assistant update changed them; None without Music Assistant.

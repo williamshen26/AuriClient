@@ -16,6 +16,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry, async_
 
 from homeassistant.core import HomeAssistant, ServiceCall  # noqa: E402
 from homeassistant.helpers import device_registry as dr, entity_registry as er  # noqa: E402
+from homeassistant.util import dt as dt_util  # noqa: E402
 
 from custom_components.hey_auri_client import satellite_firmware  # noqa: E402
 from custom_components.hey_auri_client.const import CONF_CLIENT_ID, CONF_SHARED_SECRET, DOMAIN  # noqa: E402
@@ -163,7 +164,7 @@ async def test_each_satellite_gets_the_approved_firmware_in_turn(hass: HomeAssis
     assert result["result"] == "done" and result["version"] == "1.1.0"
     assert result["satellites"] == {"assist_satellite.den": "installed", "assist_satellite.kitchen": "installed"}
     assert fleet.installs == ["update.den_auri_firmware", "update.kitchen_auri_firmware"]  # one at a time
-    assert firmware.summary() == {"firmware_status": "current", "firmware_target": "1.1.0", "satellites": 2, "satellites_current": 2}
+    assert firmware.summary() == {"firmware_status": "current", "firmware_target": "1.1.0", "satellites": 2, "satellites_current": 2, "satellites_offline": 0}
 
     # The next night there's nothing to do
     again = await firmware.async_run("1.1.0", never_busy)
@@ -219,7 +220,7 @@ async def test_a_satellite_that_doesnt_come_back_on_the_version_counts_as_a_fail
     await hass.async_block_till_done()
 
     assert result["satellites"]["assist_satellite.den"] == "failed_tonight"
-    assert firmware.summary() == {"firmware_status": "pending", "firmware_target": "1.1.0", "satellites": 1, "satellites_current": 0}
+    assert firmware.summary() == {"firmware_status": "pending", "firmware_target": "1.1.0", "satellites": 1, "satellites_current": 0, "satellites_offline": 0}
 
 
 async def test_a_satellite_that_only_updates_by_usb_is_reported(hass: HomeAssistant, fleet, firmware) -> None:
@@ -231,7 +232,7 @@ async def test_a_satellite_that_only_updates_by_usb_is_reported(hass: HomeAssist
     await hass.async_block_till_done()
 
     assert result["satellites"] == {"assist_satellite.den": "installed", "assist_satellite.office": "no_entity"}
-    assert firmware.summary() == {"firmware_status": "no_entity", "firmware_target": "1.1.0", "satellites": 2, "satellites_current": 1}
+    assert firmware.summary() == {"firmware_status": "no_entity", "firmware_target": "1.1.0", "satellites": 2, "satellites_current": 1, "satellites_offline": 0}
     assert [s.update_entity_id is None for s in find_satellites(hass)] == [False, True]
 
 
@@ -250,7 +251,7 @@ async def test_only_satellites_hey_auri_set_up_count(hass: HomeAssistant, fleet,
         "assist_satellite.kitchen": "installed",
         "assist_satellite.office": "no_entity",
     }
-    assert firmware.summary() == {"firmware_status": "no_entity", "firmware_target": "1.1.0", "satellites": 3, "satellites_current": 2}
+    assert firmware.summary() == {"firmware_status": "no_entity", "firmware_target": "1.1.0", "satellites": 3, "satellites_current": 2, "satellites_offline": 0}
     assert "assist_satellite.box" not in {s.satellite_entity_id for s in find_satellites(hass)}
 
 
@@ -260,8 +261,50 @@ async def test_a_hub_without_hey_auris_satellites_is_current(hass: HomeAssistant
     result = await firmware.async_run("1.1.0", never_busy)
 
     assert result == {"result": "done", "version": "1.1.0", "satellites": {}}
-    assert firmware.summary() == {"firmware_status": "current", "firmware_target": "1.1.0", "satellites": 0, "satellites_current": 0}
+    assert firmware.summary() == {"firmware_status": "current", "firmware_target": "1.1.0", "satellites": 0, "satellites_current": 0, "satellites_offline": 0}
     assert fleet.checks == [] and fleet.installs == []
+
+
+async def test_an_unplugged_satellite_is_tried_every_night_until_it_is_back(hass: HomeAssistant, fleet, firmware) -> None:
+    den = fleet.add("den")
+    fleet.publish("1.1.0")
+    den.show(state="unavailable")  # unplugged
+
+    for _ in range(FAILED_NIGHTS_BEFORE_GIVING_UP + 2):
+        result = await firmware.async_run("1.1.0", never_busy)
+        assert result["satellites"] == {"assist_satellite.den": "offline"}
+    assert fleet.checks == [] and fleet.installs == []  # nothing asked of a satellite that isn't there
+    assert firmware.summary()["satellites_offline"] == 0  # not a week yet
+
+    den.show(latest="1.0.0")  # plugged back in
+    result = await firmware.async_run("1.1.0", never_busy)
+    await hass.async_block_till_done()
+
+    assert result["satellites"] == {"assist_satellite.den": "installed"}
+    assert firmware.summary() == {"firmware_status": "current", "firmware_target": "1.1.0", "satellites": 1, "satellites_current": 1, "satellites_offline": 0}
+
+
+async def test_a_satellite_offline_for_a_week_is_reported(hass: HomeAssistant, fleet, firmware) -> None:
+    den = fleet.add("den")
+    fleet.add("office")
+    fleet.publish("1.1.0")
+    den.show(state="unavailable")
+    await firmware.async_run("1.1.0", never_busy)
+    await hass.async_block_till_done()
+
+    week_ago = (dt_util.utcnow() - satellite_firmware.OFFLINE_REPORTED_AFTER - timedelta(minutes=1)).isoformat()
+    firmware._offline_since[den.device_id] = week_ago
+    assert firmware.summary() == {"firmware_status": "pending", "firmware_target": "1.1.0", "satellites": 2, "satellites_current": 1, "satellites_offline": 1}
+
+    # Remembered across restarts, and cleared once it's back.
+    await firmware._async_save()
+    restarted = SatelliteFirmware(hass)
+    await restarted.async_start()
+    assert restarted.summary()["satellites_offline"] == 1
+    den.show(latest="1.0.0")
+    await restarted.async_run("1.1.0", never_busy)
+    await hass.async_block_till_done()
+    assert restarted.summary()["satellites_offline"] == 0
 
 
 async def test_no_approved_firmware_means_off(hass: HomeAssistant, fleet, firmware) -> None:
@@ -269,7 +312,7 @@ async def test_no_approved_firmware_means_off(hass: HomeAssistant, fleet, firmwa
     assert firmware.summary()["firmware_status"] is None  # never asked yet
 
     assert await firmware.async_run(None, never_busy) == {"result": "off"}
-    assert firmware.summary() == {"firmware_status": "off", "firmware_target": None, "satellites": 1, "satellites_current": 0}
+    assert firmware.summary() == {"firmware_status": "off", "firmware_target": None, "satellites": 1, "satellites_current": 0, "satellites_offline": 0}
     assert fleet.checks == [] and fleet.installs == []
 
 

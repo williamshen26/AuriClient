@@ -8,13 +8,16 @@ Hey Auri. The nightly update check (updates.py) gets the approved version with t
 
 For each satellite, in turn:
 - already on the approved version: nothing to do;
+- it's offline (unplugged, or off the Wi-Fi): left for the next night, however long that takes; one
+  offline for 7 days is reported (satellites_offline) so staff notice a satellite that's gone;
 - its update entity doesn't offer that version yet: ask it to check (the satellite reads its manifest);
-  still not offered (the firmware wasn't published for it, or it's offline) counts as a failed night;
+  still not offered (the firmware wasn't published for it) counts as a failed night;
 - it's in a conversation, ringing, or an alarm rings within 15 minutes: left for a later night;
 - otherwise install, and wait for it to come back on the new version (it restarts by itself; Home
   Assistant doesn't restart). Not back on it in 10 minutes counts as a failed night.
 
-A satellite stops being tried after 3 failed nights for a version, and Auri staff see it on their Hubs to
+A satellite stops being tried after 3 failed nights for a version (online but not offered it, or an install
+that didn't come back on it; offline nights don't count), and Auri staff see it on their Hubs to
 check list (the security summary's firmware_status). A satellite Hey Auri set up without the "Auri
 firmware" entity (its firmware updates only by USB, as satellites flashed before this did) is reported as
 no_entity.
@@ -30,7 +33,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
 from typing import Any
 
@@ -38,6 +41,7 @@ from homeassistant.core import Event, EventStateChangedData, HomeAssistant, Stat
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 
@@ -51,6 +55,8 @@ RING_SWITCH_NAME = "Timer Ringing"
 # kept by Home Assistant's ESPHome entry as `device_name`.
 SATELLITE_NAME_PREFIX = "auri-voice-"
 FAILED_NIGHTS_BEFORE_GIVING_UP = 3
+# A satellite offline this long is reported (satellites_offline): staff look into it.
+OFFLINE_REPORTED_AFTER = timedelta(days=7)
 # How long a satellite gets to read its manifest after being asked to check.
 CHECK_TIMEOUT = timedelta(seconds=60)
 # Download, install and restart: about a minute on a home connection.
@@ -118,6 +124,8 @@ class SatelliteFirmware:
         self._target: str | None = None
         # Failed nights for the target, by device ID.
         self._failures: dict[str, int] = {}
+        # Since when a satellite has been seen offline at its nightly turn, by device ID (UTC, ISO 8601).
+        self._offline_since: dict[str, str] = {}
 
     async def async_start(self) -> None:
         stored = await self._store.async_load()
@@ -126,6 +134,8 @@ class SatelliteFirmware:
             self._target = str(stored.get("target") or "") or None
             failures = stored.get("failures") or {}
             self._failures = {str(key): int(value) for key, value in failures.items()} if isinstance(failures, dict) else {}
+            offline = stored.get("offline_since") or {}
+            self._offline_since = {str(key): str(value) for key, value in offline.items()} if isinstance(offline, dict) else {}
 
     def _installed(self, satellite: SatelliteUpdate) -> str | None:
         state = self.hass.states.get(satellite.update_entity_id) if satellite.update_entity_id else None
@@ -136,7 +146,13 @@ class SatelliteFirmware:
     def summary(self) -> dict[str, Any]:
         """For the hub's security summary: firmware_status, firmware_target, satellites, satellites_current."""
         if not self._asked:
-            return {"firmware_status": None, "firmware_target": None, "satellites": None, "satellites_current": None}
+            return {
+                "firmware_status": None,
+                "firmware_target": None,
+                "satellites": None,
+                "satellites_current": None,
+                "satellites_offline": None,
+            }
         satellites = find_satellites(self.hass)
         target = self._target
         current = sum(1 for satellite in satellites if target and self._installed(satellite) == target)
@@ -159,6 +175,7 @@ class SatelliteFirmware:
             "firmware_target": target,
             "satellites": len(satellites),
             "satellites_current": current,
+            "satellites_offline": sum(1 for satellite in satellites if self._long_offline(satellite)),
         }
 
     async def async_run(self, target: str | None, busy: Callable[[], bool]) -> dict[str, Any]:
@@ -174,10 +191,31 @@ class SatelliteFirmware:
             results[satellite.satellite_entity_id] = await self._async_one(satellite, target, busy)
         return {"result": "done", "version": target, "satellites": results}
 
+    def _long_offline(self, satellite: SatelliteUpdate) -> bool:
+        since = self._offline_since.get(satellite.device_id)
+        if since is None or not self._is_offline(satellite):
+            return False
+        try:
+            return dt_util.utcnow() - datetime.fromisoformat(since) >= OFFLINE_REPORTED_AFTER
+        except ValueError:
+            return False
+
+    def _is_offline(self, satellite: SatelliteUpdate) -> bool:
+        state = self.hass.states.get(satellite.update_entity_id) if satellite.update_entity_id else None
+        return state is None or state.state in _UNAVAILABLE
+
     async def _async_one(self, satellite: SatelliteUpdate, target: str, busy: Callable[[], bool]) -> str:
         name = satellite.satellite_entity_id
         if satellite.update_entity_id is None:
             return "no_entity"
+        if self._is_offline(satellite):
+            # Unplugged or off the Wi-Fi: not a failure; tried again the next night.
+            if satellite.device_id not in self._offline_since:
+                self._offline_since[satellite.device_id] = dt_util.utcnow().isoformat()
+                await self._async_save()
+            return "offline"
+        if self._offline_since.pop(satellite.device_id, None) is not None:
+            await self._async_save()
         if self._installed(satellite) == target:
             if self._failures.pop(satellite.device_id, None) is not None:
                 await self._async_save()
@@ -271,4 +309,6 @@ class SatelliteFirmware:
         return "failed_tonight"
 
     async def _async_save(self) -> None:
-        await self._store.async_save({"asked": self._asked, "target": self._target, "failures": self._failures})
+        await self._store.async_save(
+            {"asked": self._asked, "target": self._target, "failures": self._failures, "offline_since": self._offline_since}
+        )
