@@ -496,6 +496,12 @@ On a home Auri set up, Hey Auri Client keeps itself on the version Auri support 
 
 Every other account, including one that set up Home Assistant itself, gets no version from Hey Auri, so nothing happens: update from the Marketplace as usual. A Hey Auri Client copied into `custom_components` by hand can't update itself this way.
 
+**Voice satellites** that Auri set up update the same night, before Hey Auri Client itself:
+
+- Their firmware downloads its own updates from Hey Auri and installs only firmware Hey Auri signed. Each has an **Auri firmware** update in Home Assistant.
+- Hey Auri Client puts the approved firmware on them one at a time: it asks the satellite to check for the version, installs it, and waits until the satellite is back on it (it restarts by itself, in about a minute; Home Assistant doesn't restart).
+- A satellite in a conversation or ringing, or any satellite while an alarm rings within 15 minutes, is left for another night. A satellite stops being tried after 3 failed nights for a version (offline, or the version wasn't there for it). Auri support sees that, and sees satellites whose firmware can only be updated by USB.
+
 ## Off-site backups (the Hey Auri location)
 
 With **Cloud copy** on, Hey Auri Client adds **Hey Auri** to the backup locations under **Settings → System → Backups**. A backup kept only on the hub is lost with the hub; one in the Hey Auri location can be restored on a new hub.
@@ -522,7 +528,7 @@ With **Cloud copy** on, Hey Auri Client adds **Hey Auri** to the backup location
 | `hey_auri_client.delete_auri_sticky_note` | Deletes the note with the given `note_id`. |
 | `hey_auri_client.get_auri_sticky_notes` | Returns all notes. |
 | `hey_auri_client.assign_mac` | Adds MAC addresses to a media player for Wake-on-LAN, and for pairing it with its Music Assistant player. Use it when a device has more than one network interface and Home Assistant only knows one of them. |
-| `hey_auri_client.check_for_update` | Does now what happens every night on homes Auri set up (see [Automatic updates](#automatic-updates-homes-auri-set-up)): asks Hey Auri which version to run, installs it from the Marketplace if it isn't installed, and restarts Home Assistant if it was. Returns what happened (`off`, `current`, `installed`, `busy`, `backup_failed`, `install_failed`, `failed`, `no_entity` or `unreachable`). |
+| `hey_auri_client.check_for_update` | Does now what happens every night on homes Auri set up (see [Automatic updates](#automatic-updates-homes-auri-set-up)): asks Hey Auri which version to run, puts the approved firmware on each voice satellite that can update itself, installs the client's version from the Marketplace if it isn't installed, and restarts Home Assistant if it was. Returns what happened (`off`, `current`, `installed`, `busy`, `backup_failed`, `install_failed`, `failed`, `no_entity` or `unreachable`), and under `firmware` what each satellite did (`current`, `installed`, `busy`, `failed_tonight`, `failed` or `no_entity`). |
 | `hey_auri_client.sync_bookings` | Reads the booking calendar now, rather than waiting for the next 30-minute check, and returns what it found: the number of bookings, the next booking, and whether the Guest options changed. |
 | `hey_auri_client.run_memory_job` | Runs the nightly memory processing now, for your memory and then the guests' (when guest memory is on). Without `date`, processes the days that were missed (`days_back`, default 7). With a `date`, processes that day, which must be over; add `force: true` to process a day again. Returns what was learned. Without `date`, it also rates imported preferences not rated yet, in your memory only (`rated_imports`: how many were rated, raised and made private; see [Old saved preferences](#old-saved-preferences)), and in each memory compares what was saved in conversation or imported since the last run (`compared_saves`: how many, what the comparison said about the ones with a close memory, and each one retired, with the memory that already says it). Each day's result also says what speech-to-text misheard: `mishearings` (new pairs), `mishearings_again` and `mishearings_wrong` (pairs dropped after a correction). |
 
@@ -555,7 +561,7 @@ The **Auri Memory** sensor (`sensor.auri_memory`) shows whether memory works: `d
   - on homes Auri set up, the version Hey Auri Client should run and whether its automatic update worked;
   - your automatic backups: how often, how many are kept, whether the Hey Auri location is one of them, and a fingerprint of the backup encryption key (it can't be turned back into the key; Auri support uses it to check that each hub has its own key, and that they keep the current one).
 - **Your backups, in the Hey Auri location**, with Cloud copy on (see [Off-site backups](#off-site-backups-the-hey-auri-location)): each backup, encrypted with your key, and Home Assistant's details of it (its name, date, size, version and which apps and folders it includes).
-- **Once a night**, the question of which Hey Auri Client version to run (a signed request with nothing in it).
+- **Once a night**, the question of which Hey Auri Client version and satellite firmware to run (a signed request with nothing in it).
 - **When you answer a message from Hey Auri** (see [Messages from Hey Auri](#messages-from-hey-auri)): your choice, your words, and the speaker's name if Auri knows it, kept with your account's email so Auri support can contact you.
 - **When Auri needs it**: the results of the tools it uses, such as your shopping list, your calendar events or the guest instructions you configured.
 - **Photos you attach in the Hey Auri chat**: a smaller copy (at most 1,536 pixels across) with each request of that conversation for 5 minutes, so the AI model can see it. The cloud doesn't keep it, and the link to the photo on your hub never leaves the hub.

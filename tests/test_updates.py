@@ -27,6 +27,9 @@ from custom_components.hey_auri_client.updates import (  # noqa: E402
 )
 
 RELEASES = "https://github.com/williamshen26/AuriClient/releases/tag/"
+# No satellite firmware approved (the backend below never sends one; test_satellite_firmware.py has the rest).
+FIRMWARE_OFF = {"firmware_status": "off", "firmware_target": None, "satellites": 0, "satellites_current": 0}
+FIRMWARE_NEVER_ASKED = {"firmware_status": None, "firmware_target": None, "satellites": None, "satellites_current": None}
 
 
 @pytest.fixture(autouse=True)
@@ -133,10 +136,10 @@ async def test_a_new_approved_version_is_installed_then_home_assistant_restarts(
     result = await updater.async_check()
     await hass.async_block_till_done()
 
-    assert result == {"result": "installed", "version": "v0.2.7"}
+    assert result == {"result": "installed", "version": "v0.2.7", "firmware": {"result": "off"}}
     assert marketplace.installs == [{"entity_id": "update.hey_auri_client", "version": "v0.2.7"}]
     assert len(restarts) == 1
-    assert updater.summary() == {"update_status": "current", "update_target": "v0.2.7"}
+    assert updater.summary() == {"update_status": "current", "update_target": "v0.2.7", **FIRMWARE_OFF}
 
 
 @pytest.mark.parametrize(("version", "installed", "result"), [(None, "v0.2.6", "off"), ("v0.2.6", "v0.2.6", "current")])
@@ -213,7 +216,7 @@ async def test_hey_auri_unreachable_changes_nothing(hass: HomeAssistant, make) -
     assert (await updater.async_check())["result"] == "unreachable"
 
     assert marketplace.installs == []
-    assert updater.summary() == {"update_status": None, "update_target": None}  # never told anything yet
+    assert updater.summary() == {"update_status": None, "update_target": None, **FIRMWARE_NEVER_ASKED}  # never told anything yet
 
 
 async def test_the_entity_is_found_by_its_repository(hass: HomeAssistant, make) -> None:
@@ -236,7 +239,7 @@ async def test_what_was_asked_survives_a_restart(hass: HomeAssistant, make) -> N
     await again.async_start()
     again.async_stop()
 
-    assert again.summary() == {"update_status": "pending", "update_target": "v0.2.7"}
+    assert again.summary() == {"update_status": "pending", "update_target": "v0.2.7", **FIRMWARE_OFF}
 
 
 @pytest.mark.parametrize(("options", "hour"), [({}, 3), ({CONF_MEMORY_DAY_BOUNDARY_HOUR: 6}, 5), ({CONF_MEMORY_DAY_BOUNDARY_HOUR: 0}, 23)])
@@ -273,10 +276,10 @@ async def test_without_a_finished_backup_nothing_is_installed(hass: HomeAssistan
     result = await updater.async_check()
     await hass.async_block_till_done()
 
-    assert result == {"result": "backup_failed", "version": "v0.2.7"}
+    assert result == {"result": "backup_failed", "version": "v0.2.7", "firmware": {"result": "off"}}
     assert marketplace.installs == [] and restarts == []
     # Counted like a failed install: after 3 nights staff see it on their list (update_status "failed").
-    assert updater.summary() == {"update_status": "pending", "update_target": "v0.2.7"}
+    assert updater.summary() == {"update_status": "pending", "update_target": "v0.2.7", **FIRMWARE_OFF}
 
 
 async def test_running_out_of_time_never_cancels_the_backup(hass: HomeAssistant, make, monkeypatch) -> None:
@@ -286,7 +289,7 @@ async def test_running_out_of_time_never_cancels_the_backup(hass: HomeAssistant,
     backups.hold = asyncio.Event()
     monkeypatch.setattr(updates, "BACKUP_TIMEOUT", timedelta(milliseconds=50))
 
-    assert await updater.async_check() == {"result": "backup_failed", "version": "v0.2.7"}
+    assert await updater.async_check() == {"result": "backup_failed", "version": "v0.2.7", "firmware": {"result": "off"}}
     assert marketplace.installs == [] and restarts == []
 
     backups.hold.set()  # the upload finishes later

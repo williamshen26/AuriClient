@@ -211,6 +211,10 @@ async def test_the_summary_has_counts_and_yes_or_no_only(hass: HomeAssistant, tw
         "support_last_sign_in": signed_in.created_at.isoformat(),
         "update_status": None,  # no automatic updater given
         "update_target": None,
+        "firmware_status": None,  # nor its satellites' firmware (satellite_firmware.py)
+        "firmware_target": None,
+        "satellites": None,
+        "satellites_current": None,
         "music_link": None,  # no Music Assistant (conversation/music_pairs.py; test_music_pairs.py has the rest)
         "music_pairs": None,
         # No backup integration here (backup.py; test_backup.py has the rest).

@@ -17,6 +17,9 @@ installed. It waits for a later night while a voice satellite is in a conversati
 rings within 15 minutes, and gives up
 on a version after 3 failed nights; Auri staff see that on their Hubs to check list (the security
 summary's update_status).
+
+The same answer carries the satellites' approved firmware (satellite_firmware.py), put on each satellite
+first, one at a time: a client update's backup and restart then don't hold the satellites up.
 """
 from __future__ import annotations
 
@@ -35,6 +38,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import DATA_ALARMS, DOMAIN
 from .memory.config import CONF_MEMORY_DAY_BOUNDARY_HOUR, DEFAULT_MEMORY_DAY_BOUNDARY_HOUR
+from .satellite_firmware import SatelliteFirmware
 
 if TYPE_CHECKING:
     from .saas_client import SaaSClient
@@ -105,6 +109,7 @@ class AutoUpdater:
         self._failures = 0
         self._unsub: Callable[[], None] | None = None
         self._running = asyncio.Lock()
+        self.firmware = SatelliteFirmware(hass)
 
     async def async_start(self) -> None:
         stored = await self._store.async_load()
@@ -112,6 +117,7 @@ class AutoUpdater:
             self._asked = bool(stored.get("asked"))
             self._target = str(stored.get("target") or "") or None
             self._failures = int(stored.get("failures") or 0)
+        await self.firmware.async_start()
         self.async_schedule()
 
     @callback
@@ -136,7 +142,10 @@ class AutoUpdater:
         await self.async_check()
 
     def summary(self) -> dict[str, Any]:
-        """For the hub's security summary: update_status and update_target."""
+        """For the hub's security summary: update_status and update_target, and the satellites' firmware."""
+        return {**self._client_summary(), **self.firmware.summary()}
+
+    def _client_summary(self) -> dict[str, Any]:
         if not self._asked:
             return {"update_status": None, "update_target": None}
         if self._target is None:
@@ -172,6 +181,16 @@ class AutoUpdater:
             self._failures = 0  # a new version gets its own tries
         self._asked, self._target = True, target
         await self._async_save()
+
+        firmware_target = str((answer.get("satellite_firmware") or {}).get("version") or "") or None
+        try:
+            firmware = await self.firmware.async_run(firmware_target, self._busy)
+        except Exception:  # noqa: BLE001 (the satellites never stop the client's own update)
+            _LOGGER.exception("Couldn't update the satellites' firmware")
+            firmware = {"result": "error"}
+        return {**await self._async_client_update(target), "firmware": firmware}
+
+    async def _async_client_update(self, target: str | None) -> dict[str, Any]:
         if target is None:
             return {"result": "off"}
 

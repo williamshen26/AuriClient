@@ -173,7 +173,14 @@ async def async_security_summary(
         "support_signed_in": bool(support_user is not None and support is not None and await support.async_signed_in()),
         "support_last_sign_in": last_sign_in.isoformat() if last_sign_in else None,
         # Automatic updates (updates.py): off, current, pending, failed or no_entity.
-        **(updater.summary() if updater is not None else {"update_status": None, "update_target": None}),
+        **(updater.summary() if updater is not None else {
+            "update_status": None,
+            "update_target": None,
+            "firmware_status": None,
+            "firmware_target": None,
+            "satellites": None,
+            "satellites_current": None,
+        }),
         # Whether Music Assistant's players can be read to pair them with their speakers (conversation/music_pairs.py):
         # "unreadable" after a Home Assistant or Music Assistant update changed them; None without Music Assistant.
         **music_link_summary(hass),

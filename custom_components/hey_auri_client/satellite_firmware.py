@@ -1,0 +1,256 @@
+"""Satellite firmware updates on hubs Auri set up: the version a manager approved, at night, one satellite at a time.
+
+Satellites that Hey Auri set up run firmware that downloads its own updates (AuriESPAssets
+auri-remote-updates.yaml): each has an "Auri firmware" update entity (ESPHome's http_request update),
+fed by the satellite's private manifest on firmware.hey-auri.com, and installs only firmware signed by
+Hey Auri. The nightly update check (updates.py) gets the approved version with the client's own
+(`satellite_firmware: {version}` in POST /hub/update) and hands it here first.
+
+For each satellite, in turn:
+- already on the approved version: nothing to do;
+- its update entity doesn't offer that version yet: ask it to check (the satellite reads its manifest);
+  still not offered (the firmware wasn't published for it, or it's offline) counts as a failed night;
+- it's in a conversation, ringing, or an alarm rings within 15 minutes: left for a later night;
+- otherwise install, and wait for it to come back on the new version (it restarts by itself; Home
+  Assistant doesn't restart). Not back on it in 10 minutes counts as a failed night.
+
+A satellite stops being tried after 3 failed nights for a version, and Auri staff see it on their Hubs to
+check list (the security summary's firmware_status). A satellite without the "Auri firmware" entity (its
+firmware updates only by USB, as satellites flashed before this did) is reported as no_entity.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import timedelta
+import logging
+from typing import Any
+
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, callback
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.storage import Store
+
+from .const import DOMAIN
+
+_LOGGER = logging.getLogger(__name__)
+
+# The update entity in AuriESPAssets auri-remote-updates.yaml (`name: Auri firmware`).
+FIRMWARE_ENTITY_NAME = "Auri firmware"
+FIRMWARE_ENTITY_SUFFIX = "auri_firmware"
+RING_SWITCH_NAME = "Timer Ringing"
+FAILED_NIGHTS_BEFORE_GIVING_UP = 3
+# How long a satellite gets to read its manifest after being asked to check.
+CHECK_TIMEOUT = timedelta(seconds=60)
+# Download, install and restart: about a minute on a home connection.
+INSTALL_TIMEOUT = timedelta(minutes=10)
+BUSY_SATELLITE_STATES = frozenset({"listening", "processing", "responding"})
+_UNAVAILABLE = frozenset({"unavailable", "unknown"})
+_STORAGE_VERSION = 1
+_STORAGE_KEY = f"{DOMAIN}_satellite_firmware"
+
+
+@dataclass(frozen=True)
+class SatelliteUpdate:
+    """A satellite (an ESPHome device with an Assist satellite) and its Auri firmware entity, if it has one."""
+
+    device_id: str
+    satellite_entity_id: str
+    update_entity_id: str | None
+    ring_entity_id: str | None
+
+
+def _is_firmware_entity(entry: er.RegistryEntry) -> bool:
+    return entry.domain == "update" and entry.platform == "esphome" and (
+        (entry.original_name or entry.name) == FIRMWARE_ENTITY_NAME
+        or str(entry.unique_id).endswith(FIRMWARE_ENTITY_SUFFIX)
+    )
+
+
+def _is_ring_switch(entry: er.RegistryEntry) -> bool:
+    return entry.domain == "switch" and (
+        (entry.original_name or entry.name) == RING_SWITCH_NAME or str(entry.unique_id).endswith("timer_ringing")
+    )
+
+
+def find_satellites(hass: HomeAssistant) -> list[SatelliteUpdate]:
+    """Every ESPHome voice satellite on this hub, by its device, with its Auri firmware entity."""
+    registry = er.async_get(hass)
+    found: dict[str, SatelliteUpdate] = {}
+    for entry in registry.entities.values():
+        if entry.domain != "assist_satellite" or entry.platform != "esphome" or not entry.device_id:
+            continue
+        if entry.disabled_by is not None or entry.device_id in found:
+            continue
+        on_device = er.async_entries_for_device(registry, entry.device_id)
+        update = next((item.entity_id for item in on_device if _is_firmware_entity(item)), None)
+        ring = next((item.entity_id for item in on_device if _is_ring_switch(item)), None)
+        found[entry.device_id] = SatelliteUpdate(entry.device_id, entry.entity_id, update, ring)
+    return sorted(found.values(), key=lambda satellite: satellite.satellite_entity_id)
+
+
+class SatelliteFirmware:
+    """Puts the approved firmware on each satellite, and says how far that got."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self._store: Store[dict[str, Any]] = Store(hass, _STORAGE_VERSION, _STORAGE_KEY)
+        self._asked = False
+        self._target: str | None = None
+        # Failed nights for the target, by device ID.
+        self._failures: dict[str, int] = {}
+
+    async def async_start(self) -> None:
+        stored = await self._store.async_load()
+        if isinstance(stored, dict):
+            self._asked = bool(stored.get("asked"))
+            self._target = str(stored.get("target") or "") or None
+            failures = stored.get("failures") or {}
+            self._failures = {str(key): int(value) for key, value in failures.items()} if isinstance(failures, dict) else {}
+
+    def _installed(self, satellite: SatelliteUpdate) -> str | None:
+        state = self.hass.states.get(satellite.update_entity_id) if satellite.update_entity_id else None
+        if state is None or state.state in _UNAVAILABLE:
+            return None
+        return str(state.attributes.get("installed_version") or "") or None
+
+    def summary(self) -> dict[str, Any]:
+        """For the hub's security summary: firmware_status, firmware_target, satellites, satellites_current."""
+        if not self._asked:
+            return {"firmware_status": None, "firmware_target": None, "satellites": None, "satellites_current": None}
+        satellites = find_satellites(self.hass)
+        target = self._target
+        current = sum(1 for satellite in satellites if target and self._installed(satellite) == target)
+        if target is None:
+            status = "off"
+        elif any(
+            self._failures.get(satellite.device_id, 0) >= FAILED_NIGHTS_BEFORE_GIVING_UP
+            and self._installed(satellite) != target
+            for satellite in satellites
+        ):
+            status = "failed"
+        elif any(satellite.update_entity_id is None for satellite in satellites):
+            status = "no_entity"
+        elif current == len(satellites):
+            status = "current"
+        else:
+            status = "pending"
+        return {
+            "firmware_status": status,
+            "firmware_target": target,
+            "satellites": len(satellites),
+            "satellites_current": current,
+        }
+
+    async def async_run(self, target: str | None, busy: Callable[[], bool]) -> dict[str, Any]:
+        """Put `target` on every satellite that hasn't got it. `busy` says the household needs the hub now."""
+        if target != self._target:
+            self._failures = {}  # a new version gets its own tries
+        self._asked, self._target = True, target
+        await self._async_save()
+        if target is None:
+            return {"result": "off"}
+        results: dict[str, str] = {}
+        for satellite in find_satellites(self.hass):
+            results[satellite.satellite_entity_id] = await self._async_one(satellite, target, busy)
+        return {"result": "done", "version": target, "satellites": results}
+
+    async def _async_one(self, satellite: SatelliteUpdate, target: str, busy: Callable[[], bool]) -> str:
+        name = satellite.satellite_entity_id
+        if satellite.update_entity_id is None:
+            return "no_entity"
+        if self._installed(satellite) == target:
+            if self._failures.pop(satellite.device_id, None) is not None:
+                await self._async_save()
+            return "current"
+        if self._failures.get(satellite.device_id, 0) >= FAILED_NIGHTS_BEFORE_GIVING_UP:
+            return "failed"
+
+        entity_id = satellite.update_entity_id
+        if not self._offers(self.hass.states.get(entity_id), target):
+            # The satellite reads its manifest every 6 hours: ask it now.
+            try:
+                await self.hass.services.async_call("homeassistant", "update_entity", {"entity_id": entity_id}, blocking=True)
+            except Exception as err:  # noqa: BLE001 (counted; tried again the next night)
+                return await self._async_failed(satellite, target, f"couldn't ask it to check: {type(err).__name__}: {err}")
+            offered = await self._async_wait(entity_id, lambda state: self._offers(state, target), CHECK_TIMEOUT)
+            if not offered:
+                state = self.hass.states.get(entity_id)
+                latest = state.attributes.get("latest_version") if state else None
+                return await self._async_failed(
+                    satellite, target, f"it doesn't offer {target} (offers {latest or 'nothing'}; offline, or not published for it)"
+                )
+
+        if busy() or self._satellite_busy(satellite):
+            return "busy"
+
+        _LOGGER.info("Updating %s's firmware from %s to %s", name, self._installed(satellite), target)
+        try:
+            await self.hass.services.async_call("update", "install", {"entity_id": entity_id}, blocking=True)
+        except Exception as err:  # noqa: BLE001 (counted; tried again the next night)
+            return await self._async_failed(satellite, target, f"{type(err).__name__}: {err}")
+        back = await self._async_wait(
+            entity_id,
+            lambda state: state is not None and state.state not in _UNAVAILABLE
+            and state.attributes.get("installed_version") == target,
+            INSTALL_TIMEOUT,
+        )
+        if not back:
+            return await self._async_failed(
+                satellite, target, f"it wasn't back on {target} within {int(INSTALL_TIMEOUT.total_seconds() // 60)} minutes"
+            )
+        if self._failures.pop(satellite.device_id, None) is not None:
+            await self._async_save()
+        _LOGGER.info("%s runs firmware %s", name, target)
+        return "installed"
+
+    @staticmethod
+    def _offers(state: State | None, target: str) -> bool:
+        return state is not None and state.state not in _UNAVAILABLE and state.attributes.get("latest_version") == target
+
+    def _satellite_busy(self, satellite: SatelliteUpdate) -> bool:
+        """In a conversation, or ringing: an install restarts it."""
+        state = self.hass.states.get(satellite.satellite_entity_id)
+        if state is not None and state.state in BUSY_SATELLITE_STATES:
+            _LOGGER.info("Not updating %s now: it's in a conversation", satellite.satellite_entity_id)
+            return True
+        ring = self.hass.states.get(satellite.ring_entity_id) if satellite.ring_entity_id else None
+        if ring is not None and ring.state == "on":
+            _LOGGER.info("Not updating %s now: it's ringing", satellite.satellite_entity_id)
+            return True
+        return False
+
+    async def _async_wait(self, entity_id: str, done: Callable[[State | None], bool], timeout: timedelta) -> bool:
+        """Whether the entity's state becomes `done` within `timeout`."""
+        if done(self.hass.states.get(entity_id)):
+            return True
+        reached = asyncio.Event()
+
+        @callback
+        def changed(event: Event[EventStateChangedData]) -> None:
+            if done(event.data["new_state"]):
+                reached.set()
+
+        unsub = async_track_state_change_event(self.hass, [entity_id], changed)
+        try:
+            async with asyncio.timeout(timeout.total_seconds()):
+                await reached.wait()
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            unsub()
+
+    async def _async_failed(self, satellite: SatelliteUpdate, target: str, why: str) -> str:
+        nights = self._failures.get(satellite.device_id, 0) + 1
+        self._failures[satellite.device_id] = nights
+        await self._async_save()
+        _LOGGER.warning(
+            "Couldn't put firmware %s on %s (night %s of %s): %s",
+            target, satellite.satellite_entity_id, nights, FAILED_NIGHTS_BEFORE_GIVING_UP, why,
+        )
+        return "failed_tonight"
+
+    async def _async_save(self) -> None:
+        await self._store.async_save({"asked": self._asked, "target": self._target, "failures": self._failures})
