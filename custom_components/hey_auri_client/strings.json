@@ -224,6 +224,10 @@
           "gone": "The old timer automation has been deleted already."
         }
       }
+    },
+    "satellite_stale_key": {
+      "title": "{name} has an old key and Home Assistant can't reach it",
+      "description": "{name} moved to Hey Auri's new satellite firmware with an old API key left in its memory, so it refuses Home Assistant's key and won't answer.\n\nOn firmware 1.1.2 or later it clears the old key by itself within 10 minutes of being on Wi-Fi, and Hey Auri Client then gives it Home Assistant's key: nothing to do but wait.\n\nIf this notice is still here after 20 minutes, factory-reset the satellite (hold its centre button until it plays the reset sound), set its Wi-Fi again by Bluetooth in the Home Assistant app, and it reconnects with the same entities. The notice goes away once Home Assistant reaches it."
     }
   }
 }

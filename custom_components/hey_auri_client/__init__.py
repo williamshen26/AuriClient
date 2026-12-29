@@ -57,6 +57,7 @@ from .frontend import async_register_frontend_resources
 from .issues import AuriIssues
 from .pictures import EXPIRY_INTERVAL as PICTURE_EXPIRY_INTERVAL, async_expire_pictures
 from .pictures import async_register_view as async_register_pictures_view
+from .satellite_files import async_register_view as async_register_satellite_files
 from .memory.legacy import relocate_legacy_user_data
 from .bookings.presence_notice import async_delete_presence_issue
 from .memory.logins import async_delete_logins_issue, async_update_logins_issue
@@ -81,7 +82,7 @@ from .updates import AutoUpdater
 _LOGGER = logging.getLogger(__name__)
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
-PLATFORMS = ["stt", "sensor", "tts", "button", "switch"]
+PLATFORMS = ["stt", "sensor", "tts", "button", "switch", "update"]
 MEDIA_PLAYER_SOURCES_STORAGE_VERSION = 1
 MEDIA_PLAYER_SOURCES_STORAGE_KEY = f"{DOMAIN}_media_player_sources"
 
@@ -105,6 +106,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async_register_chat_voice(hass)
     # The Home issues page's commands, its photo and video uploads, and their links (issues_panel.py).
     async_register_issues_panel(hass)
+    # The approved satellite firmware, served to the hub's satellites over plain HTTP (satellite_files.py).
+    async_register_satellite_files(hass)
 
     store: Store[dict[str, list[str]]] = runtime.setdefault(
         "media_player_sources_store",

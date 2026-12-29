@@ -13,7 +13,15 @@ its provisioning window after boot, and restarts to reopen the window while it s
 
 After a few failed handshakes Home Assistant stops reconnecting and asks to reconfigure. So once the
 key is set, a reconfigure flow for the entry is closed and the entry is reloaded: it connects again
-with the key it already had, the same entities and all.
+with the key it already had, the same entities and all. The satellite drops every connection 100 ms
+after saving a key (ESPHome's "Disconnecting all clients to reset PSK"), so the reload waits a few
+seconds, and is tried again if Home Assistant still isn't connected a minute later.
+
+A satellite that refuses the all-zeros key has a key. If it refuses Home Assistant's too, the key it has
+is stale: one left in its flash from before the fleet firmware (its earlier builds had a key compiled
+in, which hid it). Nobody can reach it then; fleet firmware 1.1.2 and later clears such a key by itself
+after 10 minutes, and a factory reset clears it at once (STALE_KEY). If it takes Home Assistant's key
+but Home Assistant isn't connected, the entry is reloaded.
 
 The key is never logged.
 """
@@ -38,6 +46,15 @@ HAS_KEY = "has_key"
 UNREACHABLE = "unreachable"
 NO_KEY_IN_ENTRY = "no_key_in_entry"
 REFUSED = "refused"
+# It refuses Home Assistant's key too: an old key left in its flash
+STALE_KEY = "stale_key"
+
+# The satellite drops every connection 100 ms after saving a key: reload after that.
+RELOAD_DELAY_SECONDS = 3
+# How long Home Assistant gets to connect after a reload, and how many reloads.
+CONNECT_WAIT_SECONDS = 60
+RELOAD_ATTEMPTS = 3
+CONNECT_POLL_SECONDS = 2
 
 
 async def async_resend_key(hass: HomeAssistant, entry: ConfigEntry) -> str:
@@ -56,11 +73,8 @@ async def async_resend_key(hass: HomeAssistant, entry: ConfigEntry) -> str:
         async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
             await client.connect(login=True)
     except InvalidEncryptionKeyAPIError:
-        # It has a key already (the satellite refuses the all-zeros one). If Home Assistant gave up on it
-        # meanwhile (a reconfigure flow is open), reconnect it with the key it has.
-        if _reconfigure_flows(hass, entry):
-            await async_reconnect(hass, entry)
-        return HAS_KEY
+        # It has a key already (the satellite refuses the all-zeros one): Home Assistant's, or a stale one
+        return await _async_has_key(hass, entry, host, key)
     except Exception as err:  # noqa: BLE001 (offline, restarting, or its window closed)
         _LOGGER.debug("Couldn't reach %s with the all-zeros key: %s", entry.title, type(err).__name__)
         return UNREACHABLE
@@ -82,6 +96,41 @@ async def async_resend_key(hass: HomeAssistant, entry: ConfigEntry) -> str:
     return KEY_SET
 
 
+async def _async_has_key(hass: HomeAssistant, entry: ConfigEntry, host: str, key: str) -> str:
+    """The satellite has a key: Home Assistant's (reconnect it if it isn't connected), or a stale one."""
+    from aioesphomeapi import APIClient, InvalidEncryptionKeyAPIError  # pylint: disable=import-outside-toplevel
+
+    client = APIClient(host, int(entry.data.get("port") or DEFAULT_PORT), None, noise_psk=key, client_info="Hey Auri Client")
+    try:
+        async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
+            await client.connect(login=True)
+    except InvalidEncryptionKeyAPIError:
+        _LOGGER.warning(
+            "%s has an old API key left in its flash and refuses Home Assistant's: it clears it by itself within "
+            "10 minutes on firmware 1.1.2 or later; otherwise factory-reset it and set its Wi-Fi again by Bluetooth",
+            entry.title,
+        )
+        return STALE_KEY
+    except Exception as err:  # noqa: BLE001 (it went away meanwhile, or takes one connection at a time)
+        _LOGGER.debug("Couldn't reach %s with its key: %s", entry.title, type(err).__name__)
+        return HAS_KEY
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+    # It takes Home Assistant's key: if Home Assistant gave up on it (a reconfigure flow, or no connection), reload
+    if _reconfigure_flows(hass, entry) or connected(entry) is False:
+        await async_reconnect(hass, entry)
+    return HAS_KEY
+
+
+def connected(entry: ConfigEntry) -> bool | None:
+    """Whether Home Assistant's ESPHome entry is connected to its device (None: can't tell)."""
+    available = getattr(getattr(entry, "runtime_data", None), "available", None)
+    return available if isinstance(available, bool) else None
+
+
 def _reconfigure_flows(hass: HomeAssistant, entry: ConfigEntry) -> list[str]:
     """The entry's open reauth or reconfigure flows (Home Assistant's "Reconfigure" notice)."""
     flows = []
@@ -92,12 +141,29 @@ def _reconfigure_flows(hass: HomeAssistant, entry: ConfigEntry) -> list[str]:
     return flows
 
 
-async def async_reconnect(hass: HomeAssistant, entry: ConfigEntry) -> None:
+async def async_reconnect(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Close the entry's reconfigure flow, if Home Assistant opened one, and reload the entry: it may have
-    stopped reconnecting after the failed handshakes, and a reload connects with the key it already has."""
+    stopped reconnecting after the failed handshakes, and a reload connects with the key it already has.
+
+    Waits first (the satellite drops connections just after saving a key), then up to a minute for Home
+    Assistant to connect, reloading again if it doesn't. Whether it connected (True when it can't tell)."""
     for flow_id in _reconfigure_flows(hass, entry):
         try:
             hass.config_entries.flow.async_abort(flow_id)
         except Exception:  # noqa: BLE001 (it finished on its own)
             pass
-    await hass.config_entries.async_reload(entry.entry_id)
+    for attempt in range(1, RELOAD_ATTEMPTS + 1):
+        await asyncio.sleep(RELOAD_DELAY_SECONDS)
+        await hass.config_entries.async_reload(entry.entry_id)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + CONNECT_WAIT_SECONDS
+        while True:
+            state = connected(entry)
+            if state is not False:
+                return True
+            if loop.time() >= deadline:
+                break
+            await asyncio.sleep(CONNECT_POLL_SECONDS)
+        _LOGGER.info("Home Assistant isn't connected to %s after reload %s of %s", entry.title, attempt, RELOAD_ATTEMPTS)
+    _LOGGER.warning("Home Assistant didn't connect to %s after %s reloads", entry.title, RELOAD_ATTEMPTS)
+    return False

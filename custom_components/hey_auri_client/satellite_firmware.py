@@ -39,6 +39,12 @@ signed file serves every satellite. Its answer names the fleet manifest (the fil
   (satellite_keys.py). A check every 10 minutes does the same for any keyless Hey Auri satellite.
 - Each satellite's own setup-hotspot password comes from Hey Auri (POST /hub/satellite-setup) and is
   written once with its `set_setup_password` action; the client remembers which it wrote (a hash).
+- A fleet satellite gets the file from the hub itself over plain HTTP (satellite_files.py): TLS needs
+  memory a satellite may lack. If it hasn't fetched it within 30 seconds, it gets the HTTPS link.
+- A satellite with an old key left in its flash refuses Home Assistant's key (satellite_keys STALE_KEY):
+  a Repairs notice says so until Home Assistant reaches it again.
+- Each fleet satellite has an "Auri firmware" update entity on its device page (update.py), installing
+  the approved version now through the same steps (async_install_one).
 """
 from __future__ import annotations
 
@@ -50,7 +56,8 @@ import hashlib
 import logging
 from typing import Any
 
-from homeassistant.helpers import device_registry as dr
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr, issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 
@@ -61,7 +68,8 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .satellite_keys import async_resend_key
+from .satellite_files import get_files
+from .satellite_keys import STALE_KEY, async_resend_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -88,6 +96,9 @@ MANIFEST_TIMEOUT_SECONDS = 30
 INSTALL_ACTION = "install_firmware"
 SET_PASSWORD_ACTION = "set_setup_password"
 _STORAGE_KEY = f"{DOMAIN}_satellite_firmware"
+# How long a satellite gets to start fetching the hub's local copy before it's given the HTTPS link.
+FETCH_START_TIMEOUT = timedelta(seconds=30)
+STALE_KEY_ISSUE = "satellite_stale_key"
 
 
 @dataclass(frozen=True)
@@ -163,7 +174,13 @@ class SatelliteFirmware:
         self._offline_since: dict[str, str] = {}
         # Which setup password was written to each fleet satellite (a hash, never the password), by device ID.
         self._passwords_written: dict[str, str] = {}
+        # The approved fleet version's manifest (for installs from the update entities between nights).
+        self._manifest: str | None = None
         self._unsub_key_check: Callable[[], None] | None = None
+        # One install at a time: the nightly run and the update entities' Install buttons.
+        self._lock = asyncio.Lock()
+        self._listeners: list[Callable[[], None]] = []
+        self.installing: set[str] = set()
 
     async def async_start(self) -> None:
         stored = await self._store.async_load()
@@ -176,6 +193,29 @@ class SatelliteFirmware:
             self._offline_since = {str(key): str(value) for key, value in offline.items()} if isinstance(offline, dict) else {}
             written = stored.get("passwords_written") or {}
             self._passwords_written = {str(key): str(value) for key, value in written.items()} if isinstance(written, dict) else {}
+            self._manifest = str(stored.get("fleet_manifest") or "") or None
+
+    @property
+    def target(self) -> str | None:
+        """The version Hey Auri approved for this hub's satellites, when it's a fleet version."""
+        return self._target if self._manifest else None
+
+    @callback
+    def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Called when the approved version, a satellite's install, or the satellites change (update.py)."""
+        self._listeners.append(listener)
+
+        @callback
+        def remove() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return remove
+
+    @callback
+    def _notify(self) -> None:
+        for listener in list(self._listeners):
+            listener()
 
     @callback
     def async_start_key_check(self) -> None:
@@ -193,11 +233,29 @@ class SatelliteFirmware:
         """Every 10 minutes: a Hey Auri satellite that's offline to Home Assistant may be keyless (after a
         factory reset): give it its key back. Quick when it isn't: the satellite refuses the all-zeros key."""
         for satellite in find_satellites(self.hass):
-            if not self._is_offline(satellite) or satellite.config_entry_id is None:
+            if satellite.config_entry_id is None:
+                continue
+            if not self._is_offline(satellite):
+                self._stale_key_notice(satellite, False)
                 continue
             entry = self.hass.config_entries.async_get_entry(satellite.config_entry_id)
             if entry is not None:
-                await async_resend_key(self.hass, entry)
+                self._stale_key_notice(satellite, await async_resend_key(self.hass, entry) == STALE_KEY)
+        self._notify()
+
+    @callback
+    def _stale_key_notice(self, satellite: SatelliteUpdate, stale: bool) -> None:
+        """The Repairs notice for a satellite whose old key locks Home Assistant out."""
+        issue_id = f"{STALE_KEY_ISSUE}_{satellite.device_id}"
+        if not stale:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        device = dr.async_get(self.hass).async_get(satellite.device_id)
+        ir.async_create_issue(
+            self.hass, DOMAIN, issue_id, is_fixable=False, severity=ir.IssueSeverity.WARNING,
+            translation_key=STALE_KEY_ISSUE,
+            translation_placeholders={"name": (device.name_by_user or device.name) if device else satellite.device_name},
+        )
 
     def _installed(self, satellite: SatelliteUpdate) -> str | None:
         if satellite.update_entity_id is not None:
@@ -205,6 +263,10 @@ class SatelliteFirmware:
             if state is not None and state.state not in _UNAVAILABLE:
                 return str(state.attributes.get("installed_version") or "") or None
         # The fleet firmware has no update entity (and an old one is left unavailable): the device's version
+        return self._device_version(satellite)
+
+    def device_version(self, satellite: SatelliteUpdate) -> str | None:
+        """The firmware version the satellite reports, or None while it's offline."""
         return self._device_version(satellite)
 
     def _device_version(self, satellite: SatelliteUpdate) -> str | None:
@@ -265,9 +327,25 @@ class SatelliteFirmware:
 
         `fleet` is /hub/update's satellite_firmware for a fleet version (with `manifest`); `passwords` asks Hey
         Auri for the satellites' own setup passwords (POST /hub/satellite-setup)."""
+        async with self._lock:
+            try:
+                return await self._async_run(target, busy, fleet, passwords)
+            finally:
+                if (files := get_files(self.hass)) is not None:
+                    files.release()
+                self._notify()
+
+    async def _async_run(
+        self,
+        target: str | None,
+        busy: Callable[[], bool],
+        fleet: dict[str, Any] | None,
+        passwords: Callable[[], Awaitable[dict[str, str]]] | None,
+    ) -> dict[str, Any]:
         if target != self._target:
             self._failures = {}  # a new version gets its own tries
         self._asked, self._target = True, target
+        self._manifest = (str(fleet.get("manifest") or "") or None) if fleet and fleet.get("fleet") and target else None
         await self._async_save()
         if target is None:
             return {"result": "off"}
@@ -307,10 +385,13 @@ class SatelliteFirmware:
         return url, md5
 
     async def _async_one_fleet(
-        self, satellite: SatelliteUpdate, target: str, busy: Callable[[], bool], source: tuple[str, str]
+        self, satellite: SatelliteUpdate, target: str, busy: Callable[[], bool], source: tuple[str, str],
+        *, manual: bool = False,
     ) -> str:
         """One satellite to a fleet version: through its old entity (its manifest points at the fleet file) or
-        its install_firmware action, then its key back if it comes back without one."""
+        its install_firmware action, then its key back if it comes back without one.
+
+        `manual` (the update entity's Install): tried even after 3 failed nights, and not counted as one."""
         name = satellite.satellite_entity_id
         on_fleet = self._on_fleet(satellite)
         if satellite.update_entity_id is None and not on_fleet:
@@ -325,39 +406,97 @@ class SatelliteFirmware:
             if self._failures.pop(satellite.device_id, None) is not None:
                 await self._async_save()
             return "current"
-        if self._failures.get(satellite.device_id, 0) >= FAILED_NIGHTS_BEFORE_GIVING_UP:
+        if not manual and self._failures.get(satellite.device_id, 0) >= FAILED_NIGHTS_BEFORE_GIVING_UP:
             return "failed"
+        failed = self._async_failed if not manual else self._async_failed_once
         if not on_fleet:
             entity_id = str(satellite.update_entity_id)
             if not self._offers(self.hass.states.get(entity_id), target):
                 try:
                     await self.hass.services.async_call("homeassistant", "update_entity", {"entity_id": entity_id}, blocking=True)
                 except Exception as err:  # noqa: BLE001
-                    return await self._async_failed(satellite, target, f"couldn't ask it to check: {type(err).__name__}: {err}")
+                    return await failed(satellite, target, f"couldn't ask it to check: {type(err).__name__}: {err}")
                 if not await self._async_wait(entity_id, lambda state: self._offers(state, target), CHECK_TIMEOUT):
-                    return await self._async_failed(satellite, target, f"it doesn't offer {target} (its manifest isn't moved yet)")
+                    return await failed(satellite, target, f"it doesn't offer {target} (its manifest isn't moved yet)")
         if busy() or self._satellite_busy(satellite):
             return "busy"
 
         _LOGGER.info("Updating %s's firmware from %s to %s (fleet)", name, self._installed(satellite), target)
+        self.installing.add(satellite.device_id)
+        self._notify()
         try:
-            if on_fleet:
-                url, md5 = source
-                await self.hass.services.async_call(
-                    "esphome", satellite.action(INSTALL_ACTION), {"firmware_url": url, "firmware_md5": md5}, blocking=True
+            try:
+                if on_fleet:
+                    await self._async_install_action(satellite, target, source)
+                else:
+                    await self.hass.services.async_call("update", "install", {"entity_id": satellite.update_entity_id}, blocking=True)
+            except Exception as err:  # noqa: BLE001 (counted; tried again the next night)
+                return await failed(satellite, target, f"{type(err).__name__}: {err}")
+            if not await self._async_wait_fleet(satellite, target):
+                return await failed(
+                    satellite, target, f"it wasn't back on {target} within {int(INSTALL_TIMEOUT.total_seconds() // 60)} minutes"
                 )
-            else:
-                await self.hass.services.async_call("update", "install", {"entity_id": satellite.update_entity_id}, blocking=True)
-        except Exception as err:  # noqa: BLE001 (counted; tried again the next night)
-            return await self._async_failed(satellite, target, f"{type(err).__name__}: {err}")
-        if not await self._async_wait_fleet(satellite, target):
-            return await self._async_failed(
-                satellite, target, f"it wasn't back on {target} within {int(INSTALL_TIMEOUT.total_seconds() // 60)} minutes"
-            )
+        finally:
+            self.installing.discard(satellite.device_id)
+            self._notify()
         if self._failures.pop(satellite.device_id, None) is not None:
             await self._async_save()
         _LOGGER.info("%s runs firmware %s", name, target)
         return "installed"
+
+    async def _async_install_action(self, satellite: SatelliteUpdate, target: str, source: tuple[str, str]) -> None:
+        """The install_firmware action: with the hub's own plain-http copy, or the HTTPS link if the satellite
+        doesn't fetch that (or the hub has no plain-http address)."""
+        url, md5 = source
+        files = get_files(self.hass)
+        local = await files.async_local_url(url, md5, target) if files is not None else None
+        if local is not None and files is not None:
+            before = files.fetches()
+            await self.hass.services.async_call(
+                "esphome", satellite.action(INSTALL_ACTION), {"firmware_url": local, "firmware_md5": md5}, blocking=True
+            )
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + FETCH_START_TIMEOUT.total_seconds()
+            while loop.time() < deadline:
+                if files.fetches() > before:
+                    return
+                await asyncio.sleep(FLEET_POLL_SECONDS)
+            _LOGGER.info("%s didn't fetch the hub's copy of %s: giving it the HTTPS link", satellite.satellite_entity_id, target)
+        await self.hass.services.async_call(
+            "esphome", satellite.action(INSTALL_ACTION), {"firmware_url": url, "firmware_md5": md5}, blocking=True
+        )
+
+    async def async_install_one(self, device_id: str) -> str:
+        """The update entity's Install: the approved fleet version on this satellite now (not waiting for the night).
+        Raises HomeAssistantError with the reason when it can't."""
+        target, manifest = self._target, self._manifest
+        if not target or not manifest:
+            raise HomeAssistantError(
+                "Hey Auri hasn't approved a firmware version for this hub's satellites yet "
+                "(run Hey Auri Client: Check for update to ask now)"
+            )
+        satellite = next((s for s in find_satellites(self.hass) if s.device_id == device_id), None)
+        if satellite is None:
+            raise HomeAssistantError("This isn't one of Hey Auri's satellites")
+        async with self._lock:
+            try:
+                source = await self._async_fleet_source(manifest, target)
+                if source is None:
+                    raise HomeAssistantError(f"Couldn't read the manifest of firmware {target}")
+                result = await self._async_one_fleet(satellite, target, lambda: False, source, manual=True)
+            finally:
+                if (files := get_files(self.hass)) is not None:
+                    files.release()
+                self._notify()
+        if result in ("installed", "current"):
+            return result
+        reasons = {
+            "busy": "it's in a conversation or ringing: try again in a moment",
+            "offline": "it's offline",
+            "no_entity": "it can only be updated by USB",
+            "failed_tonight": f"it didn't come back on {target}; the log has the reason",
+        }
+        raise HomeAssistantError(f"Couldn't install firmware {target}: {reasons.get(result, result)}")
 
     async def _async_wait_fleet(self, satellite: SatelliteUpdate, target: str) -> bool:
         """Wait for the device to report `target`, giving it its key back the moment it answers without one."""
@@ -367,9 +506,11 @@ class SatelliteFirmware:
         await asyncio.sleep(FLEET_POLL_SECONDS)  # it's restarting
         while loop.time() < deadline:
             if self._device_version(satellite) == target:
+                self._stale_key_notice(satellite, False)
                 return True
             if entry is not None and self._is_offline(satellite):
-                await async_resend_key(self.hass, entry)  # keyless: its key; stuck on reconfigure: a reload
+                # keyless: its key; stuck on reconfigure: a reload; an old key: the Repairs notice
+                self._stale_key_notice(satellite, await async_resend_key(self.hass, entry) == STALE_KEY)
             await asyncio.sleep(FLEET_POLL_SECONDS)
         return self._device_version(satellite) == target
 
@@ -527,8 +668,13 @@ class SatelliteFirmware:
         )
         return "failed_tonight"
 
+    async def _async_failed_once(self, satellite: SatelliteUpdate, target: str, why: str) -> str:
+        """A manual install that failed: logged, not counted as a failed night."""
+        _LOGGER.warning("Couldn't put firmware %s on %s: %s", target, satellite.satellite_entity_id, why)
+        return "failed_tonight"
+
     async def _async_save(self) -> None:
         await self._store.async_save(
             {"asked": self._asked, "target": self._target, "failures": self._failures, "offline_since": self._offline_since,
-             "passwords_written": self._passwords_written}
+             "passwords_written": self._passwords_written, "fleet_manifest": self._manifest}
         )

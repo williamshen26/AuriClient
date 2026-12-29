@@ -75,6 +75,8 @@ class FleetSatellite:
         self.installs: list[dict[str, Any]] = []
         self.passwords: list[str] = []
         self.update: str | None = None
+        self.fetch: Any = None  # the hub's SatelliteFiles, when the test serves the file locally
+        self.ignore_local = False
         if on_fleet:
             self.register_actions()
         else:
@@ -93,7 +95,14 @@ class FleetSatellite:
 
         async def install(call: ServiceCall) -> None:
             self.installs.append(dict(call.data))
-            self.hass.async_create_task(self.restart(str(self.installs[-1]["firmware_url"]).split("/")[-2]))
+            url = str(call.data["firmware_url"])
+            version = url.split("/")[-2]
+            if url.startswith("http://"):  # the hub's own copy
+                if self.ignore_local:
+                    return  # can't reach it: nothing happens
+                if self.fetch is not None:
+                    assert self.fetch.serve(version) is not None
+            self.hass.async_create_task(self.restart(version))
 
         async def set_password(call: ServiceCall) -> None:
             self.passwords.append(call.data["setup_password"])
@@ -297,17 +306,21 @@ async def test_the_nightly_check_installs_the_fleet_version_and_writes_the_passw
 
 
 class FakeApi:
-    """aioesphomeapi's APIClient: refuses the all-zeros key when the satellite has one."""
+    """aioesphomeapi's APIClient: refuses the all-zeros key when the satellite has one, and any other wrong key."""
 
     has_key = False
+    satellite_key = "abc="  # the key it has (when has_key): Home Assistant's, unless a test says otherwise
     accepted: list[bytes] = []
     InvalidKey = type("InvalidEncryptionKeyAPIError", (Exception,), {})
 
     def __init__(self, host, port, password, noise_psk=None, client_info=None) -> None:
-        assert noise_psk == "ZERO"
+        self.psk = noise_psk
 
     async def connect(self, login=True) -> None:
-        if FakeApi.has_key:
+        if self.psk == "ZERO":
+            if FakeApi.has_key:
+                raise FakeApi.InvalidKey()
+        elif not FakeApi.has_key or self.psk != FakeApi.satellite_key:
             raise FakeApi.InvalidKey()
 
     async def noise_encryption_set_key(self, key: bytes) -> bool:
@@ -325,7 +338,10 @@ def api(monkeypatch):
     module.InvalidEncryptionKeyAPIError = FakeApi.InvalidKey
     module.ZERO_NOISE_PSK = "ZERO"
     monkeypatch.setitem(sys.modules, "aioesphomeapi", module)
-    FakeApi.has_key, FakeApi.accepted = False, []
+    monkeypatch.setattr(satellite_keys, "RELOAD_DELAY_SECONDS", 0)
+    monkeypatch.setattr(satellite_keys, "CONNECT_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(satellite_keys, "CONNECT_POLL_SECONDS", 0.01)
+    FakeApi.has_key, FakeApi.satellite_key, FakeApi.accepted = False, "abc=", []
     return FakeApi
 
 
@@ -360,3 +376,209 @@ async def test_an_entry_without_a_key_sends_nothing(hass, api) -> None:
 async def _record(calls: list[str], entry_id: str) -> bool:
     calls.append(entry_id)
     return True
+
+
+async def test_a_satellite_with_an_old_key_is_reported_stale_and_not_reloaded(hass, api, monkeypatch) -> None:
+    entry = MockConfigEntry(domain="esphome", data={"device_name": "auri-voice-0a1fc3", "host": "h", "noise_psk": "abc="})
+    entry.add_to_hass(hass)
+    reloads: list[str] = []
+    monkeypatch.setattr(hass.config_entries, "async_reload", lambda entry_id: _record(reloads, entry_id))
+    api.has_key, api.satellite_key = True, "old="  # a key left in its flash from before the fleet firmware
+
+    assert await satellite_keys.async_resend_key(hass, entry) == satellite_keys.STALE_KEY
+    assert api.accepted == [] and reloads == []
+
+
+class Runtime:
+    available = False
+
+
+async def test_a_satellite_with_home_assistants_key_but_no_connection_gets_a_reload(hass, api, monkeypatch) -> None:
+    entry = MockConfigEntry(domain="esphome", data={"device_name": "auri-voice-0a1fc3", "host": "h", "noise_psk": "abc="})
+    entry.add_to_hass(hass)
+    entry.runtime_data = Runtime()
+    reloads: list[str] = []
+
+    async def reload(entry_id: str) -> bool:
+        reloads.append(entry_id)
+        entry.runtime_data.available = True  # the reload connected
+        return True
+
+    monkeypatch.setattr(hass.config_entries, "async_reload", reload)
+    api.has_key = True
+
+    assert await satellite_keys.async_resend_key(hass, entry) == satellite_keys.HAS_KEY
+    assert reloads == [entry.entry_id]
+
+
+async def test_the_reload_is_tried_again_while_home_assistant_stays_disconnected(hass, api, monkeypatch) -> None:
+    entry = MockConfigEntry(domain="esphome", data={"device_name": "auri-voice-631aba", "host": "h", "noise_psk": "abc="})
+    entry.add_to_hass(hass)
+    entry.runtime_data = Runtime()
+    reloads: list[str] = []
+    monkeypatch.setattr(hass.config_entries, "async_reload", lambda entry_id: _record(reloads, entry_id))
+
+    assert await satellite_keys.async_reconnect(hass, entry) is False
+    assert len(reloads) == satellite_keys.RELOAD_ATTEMPTS
+
+
+# ── fleet fixes: the stale-key notice, the hub's own copy, the update entity ──
+
+
+async def test_a_stale_key_raises_a_repairs_notice_that_goes_when_the_satellite_is_back(hass, world, firmware, monkeypatch) -> None:
+    from homeassistant.helpers import issue_registry as ir
+
+    kitchen = world.add("0a1fc3", "1.1.0", on_fleet=True)
+    hass.states.async_set(kitchen.satellite, "unavailable")
+
+    async def stale(hass_, entry) -> str:
+        return satellite_keys.STALE_KEY
+
+    monkeypatch.setattr(satellite_firmware, "async_resend_key", stale)
+    await firmware._async_key_check()
+    issue_id = f"satellite_stale_key_{kitchen.device_id}"
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert issue is not None and issue.translation_placeholders == {"name": "auri-voice-0a1fc3"}
+
+    hass.states.async_set(kitchen.satellite, "idle")  # the key cleared itself and the client gave HA's
+    await firmware._async_key_check()
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+
+DATA = b"signed fleet firmware"
+REAL_MD5 = __import__("hashlib").md5(DATA).hexdigest()
+LOCAL = "http://192.168.1.74:8123/api/hey_auri_client/satellite_firmware/1.1.0/firmware.ota.bin"
+
+
+@pytest.fixture
+def served(hass, aioclient_mock, monkeypatch):
+    """The hub serves the file itself: a plain-http local address, the file downloadable from Hey Auri."""
+    from custom_components.hey_auri_client import satellite_files
+
+    aioclient_mock.get(MANIFEST, json={"version": "1.1.0", "builds": [{"ota": {"path": FILE, "md5": REAL_MD5}}]})
+    aioclient_mock.get(FILE, content=DATA)
+    monkeypatch.setattr(satellite_files.SatelliteFiles, "local_base", lambda self: "http://192.168.1.74:8123")
+    monkeypatch.setattr(satellite_firmware, "FETCH_START_TIMEOUT", timedelta(milliseconds=100))
+    files = satellite_files.SatelliteFiles(hass)
+    hass.data[satellite_files.DATA_FILES] = files
+    return files
+
+
+async def test_a_fleet_satellite_gets_the_hubs_own_copy_over_plain_http(hass, world, firmware, served) -> None:
+    kitchen = world.add("0a1fc3", "1.0.9", on_fleet=True)
+    kitchen.fetch = served  # it downloads what the link points at
+
+    result = await firmware.async_run("1.1.0", never_busy, fleet=FLEET_ANSWER)
+    await hass.async_block_till_done()
+
+    assert result["satellites"] == {kitchen.satellite: "installed"}
+    assert kitchen.installs == [{"firmware_url": LOCAL, "firmware_md5": REAL_MD5}]
+    assert served.serve("1.1.0") is None  # released after the run
+
+
+async def test_a_satellite_that_doesnt_fetch_the_local_copy_gets_the_https_link(hass, world, firmware, served) -> None:
+    kitchen = world.add("0a1fc3", "1.0.9", on_fleet=True)
+    kitchen.ignore_local = True  # another network segment: it can't reach the hub's port
+
+    result = await firmware.async_run("1.1.0", never_busy, fleet=FLEET_ANSWER)
+    await hass.async_block_till_done()
+
+    assert result["satellites"] == {kitchen.satellite: "installed"}
+    assert [call["firmware_url"] for call in kitchen.installs] == [LOCAL, FILE]
+
+
+async def test_a_downloaded_file_that_doesnt_match_the_md5_is_never_served(hass, world, firmware, served, aioclient_mock) -> None:
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(MANIFEST, json={"version": "1.1.0", "builds": [{"ota": {"path": FILE, "md5": REAL_MD5}}]})
+    aioclient_mock.get(FILE, content=b"tampered")
+    kitchen = world.add("0a1fc3", "1.0.9", on_fleet=True)
+
+    await firmware.async_run("1.1.0", never_busy, fleet=FLEET_ANSWER)
+    await hass.async_block_till_done()
+
+    assert [call["firmware_url"] for call in kitchen.installs] == [FILE]
+
+
+async def test_the_view_serves_only_the_current_version(hass, served) -> None:
+    assert served.serve("1.1.0") is None
+    assert await served.async_local_url(FILE, REAL_MD5, "1.1.0") == LOCAL
+    assert served.serve("1.1.0") == DATA and served.fetches() == 1
+    assert served.serve("1.0.9") is None
+    assert await served.async_local_url(FILE, REAL_MD5, "../etc") is None
+
+
+async def test_install_one_needs_an_approved_fleet_version(hass, world, firmware) -> None:
+    from homeassistant.exceptions import HomeAssistantError
+
+    kitchen = world.add("0a1fc3", "1.1.0", on_fleet=True)
+    with pytest.raises(HomeAssistantError, match="hasn't approved"):
+        await firmware.async_install_one(kitchen.device_id)
+
+
+async def test_the_update_entity_shows_the_approved_version_and_installs_it(hass, world, firmware, manifest) -> None:
+    from custom_components.hey_auri_client.update import SatelliteFirmwareEntity
+
+    kitchen = world.add("0a1fc3", "1.1.0", on_fleet=True)
+    await firmware.async_run("1.1.0", never_busy, fleet=FLEET_ANSWER)  # tonight: current
+    satellite = satellite_firmware.find_satellites(hass)[0]
+    entity = SatelliteFirmwareEntity(firmware, satellite, dr.async_get(hass).async_get(satellite.device_id))
+    entity.hass = hass
+    assert (entity.installed_version, entity.latest_version, entity.available) == ("1.1.0", "1.1.0", True)
+
+    # Hey Auri approves 1.1.1 (fleet); the satellite is busy at night, so it waits
+    newer = {"version": "1.1.1", "fleet": True, "manifest": MANIFEST.replace("1.1.0", "1.1.1")}
+    manifest.get(newer["manifest"], json={"version": "1.1.1", "builds": [{"ota": {"path": FILE.replace("1.1.0", "1.1.1"), "md5": MD5}}]})
+    await firmware.async_run("1.1.1", lambda: True, fleet=newer)
+    assert (entity.installed_version, entity.latest_version) == ("1.1.0", "1.1.1")
+
+    await entity.async_install(None, False)  # the Install button
+    await hass.async_block_till_done()
+    assert kitchen.installed == "1.1.1" and entity.installed_version == "1.1.1"
+    assert not entity.in_progress
+
+
+async def test_the_update_entity_is_unavailable_while_the_satellite_is_offline(hass, world, firmware) -> None:
+    from custom_components.hey_auri_client.update import SatelliteFirmwareEntity
+
+    kitchen = world.add("0a1fc3", "1.1.0", on_fleet=True)
+    satellite = satellite_firmware.find_satellites(hass)[0]
+    entity = SatelliteFirmwareEntity(firmware, satellite, dr.async_get(hass).async_get(satellite.device_id))
+    entity.hass = hass
+    hass.states.async_set(kitchen.satellite, "unavailable")
+    assert not entity.available and entity.installed_version is None
+
+
+async def test_the_update_entity_joins_the_satellites_own_device_and_strays_are_removed(hass, world, firmware) -> None:
+    from pytest_homeassistant_custom_component.common import MockEntityPlatform
+
+    from custom_components.hey_auri_client import update as update_platform
+
+    kitchen = world.add("0a1fc3", "1.1.1", on_fleet=True)
+    devices, entities = dr.async_get(hass), er.async_get(hass)
+    devices.async_update_device(kitchen.device_id, new_connections={(dr.CONNECTION_NETWORK_MAC, "20:f8:3b:0a:1f:c3")})
+    client = MockConfigEntry(domain=DOMAIN, title="Hey Auri Client", data={CONF_CLIENT_ID: "c", CONF_SHARED_SECRET: "s"})
+    client.add_to_hass(hass)
+    # What the first test build left: a second device with the satellite's MAC, the entity on it
+    stray = devices.async_get_or_create(config_entry_id=client.entry_id,
+                                        connections={(dr.CONNECTION_NETWORK_MAC, "20:f8:3b:0a:1f:c3")})
+    assert stray.id != kitchen.device_id
+    entities.async_get_or_create("update", DOMAIN, f"{kitchen.device_id}_auri_fleet_firmware",
+                                 config_entry=client, device_id=stray.id, suggested_object_id="hey_auri_client_auri_firmware")
+    hass.data.setdefault(DOMAIN, {})[client.entry_id] = {"updater": types.SimpleNamespace(firmware=firmware)}
+
+    added: list = []
+    platform = MockEntityPlatform(hass, domain="update", platform_name=DOMAIN)
+    platform.config_entry = client
+
+    def add_entities(new, update_before_add=False):
+        added.extend(new)
+        hass.async_create_task(platform.async_add_entities(new))
+
+    await update_platform.async_setup_entry(hass, client, add_entities)
+    await hass.async_block_till_done()
+
+    assert len(added) == 1 and added[0].device_entry.id == kitchen.device_id
+    item = entities.async_get_entity_id("update", DOMAIN, f"{kitchen.device_id}_auri_fleet_firmware")
+    assert item is not None and entities.async_get(item).device_id == kitchen.device_id
+    assert devices.async_get(stray.id) is None  # the stray device is gone
+    assert devices.async_get(kitchen.device_id) is not None
