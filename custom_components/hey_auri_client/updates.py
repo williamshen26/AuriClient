@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 UPDATE_PATH = "/hub/update"
+SATELLITE_SETUP_PATH = "/hub/satellite-setup"
 REPOSITORY = "williamshen26/AuriClient"
 ENTITY_ID = "update.hey_auri_client"
 FAILED_NIGHTS_BEFORE_GIVING_UP = 3
@@ -118,12 +119,13 @@ class AutoUpdater:
             self._target = str(stored.get("target") or "") or None
             self._failures = int(stored.get("failures") or 0)
         await self.firmware.async_start()
+        self.firmware.async_start_key_check()
         self.async_schedule()
 
     @callback
     def async_schedule(self) -> None:
         """Every night at a random minute of the first half of the hour before memory's night job."""
-        self.async_stop()
+        self._stop_nightly()
         self._unsub = async_track_time_change(
             self.hass,
             self._async_nightly,
@@ -134,6 +136,11 @@ class AutoUpdater:
 
     @callback
     def async_stop(self) -> None:
+        self._stop_nightly()
+        self.firmware.async_stop()
+
+    @callback
+    def _stop_nightly(self) -> None:
         if self._unsub is not None:
             self._unsub()
             self._unsub = None
@@ -182,13 +189,23 @@ class AutoUpdater:
         self._asked, self._target = True, target
         await self._async_save()
 
-        firmware_target = str((answer.get("satellite_firmware") or {}).get("version") or "") or None
+        satellite_firmware = answer.get("satellite_firmware") or {}
+        firmware_target = str(satellite_firmware.get("version") or "") or None
         try:
-            firmware = await self.firmware.async_run(firmware_target, self._busy)
+            firmware = await self.firmware.async_run(
+                firmware_target, self._busy, fleet=satellite_firmware, passwords=self._async_satellite_passwords
+            )
         except Exception:  # noqa: BLE001 (the satellites never stop the client's own update)
             _LOGGER.exception("Couldn't update the satellites' firmware")
             firmware = {"result": "error"}
         return {**await self._async_client_update(target), "firmware": firmware}
+
+    async def _async_satellite_passwords(self) -> dict[str, str]:
+        """The hub's satellites' own setup passwords (fleet firmware), by satellite ID. Never logged."""
+        answer = await self.client.post_json(SATELLITE_SETUP_PATH, {}, timeout_seconds=_ASK_TIMEOUT_SECONDS,
+                                             measurement_key="satellite_setup")
+        satellites = answer.get("satellites") or {}
+        return {str(key): str(value) for key, value in satellites.items()} if isinstance(satellites, dict) else {}
 
     async def _async_client_update(self, target: str | None) -> dict[str, Any]:
         if target is None:
