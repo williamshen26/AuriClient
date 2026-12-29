@@ -824,7 +824,12 @@ class AuriIssuesPanel extends HTMLElement {
     const update = async (changes, ...saved) => {
       const result = await this._ws({ type: `${AURI_ISSUES_WS}/update`, item_id: item.id, ...changes });
       if (result) {
+        // The list's update may have redrawn the fields already, with the draft still kept: draw them again
+        // without it, so an added note's box is empty.
         this._forget(...saved);
+        if (saved.length) {
+          this._render();
+        }
       }
       return result;
     };

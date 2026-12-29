@@ -5,7 +5,9 @@ To-do panel showed to every login) and shown in the "Home issues" panel, for adm
 They're never an entity, so Assist and a guest turn never see them; owner mode reaches them through the
 shopping-list tools (list "issues"). Items get on the list four ways:
 - report_issue, while a guest tells Auri about a problem, with any photos they sent in the Hey Auri chat; urgent
-  ones go to the household's phones at once. Before a stay's check-in, whoever is here in guest mode isn't its
+  ones go to the household's phones at once. A report in other words than an open item's (a loud fan, the fan's
+  strange noise) is matched by meaning after Auri has answered (/memory/stay-issues with the report as the
+  transcript): the same problem goes on that item as a dated line, with its photos, not on an item of its own. Before a stay's check-in, whoever is here in guest mode isn't its
   guests (a cleaner, the household while presence is wrong): those reports say "between stays", aren't in that
   stay's summary, and every one goes to the household's phones at once;
 - the check-out question: from the evening before check-out the hub has Auri ask once whether anything was
@@ -63,6 +65,7 @@ ASK_NOT_BEFORE_CHECK_IN = timedelta(hours=12)
 # erased, right at the end) before going without it.
 SUMMARY_WAIT = timedelta(minutes=10)
 PASS_TIMEOUT_SECONDS = 120
+MATCH_TIMEOUT_SECONDS = 20  # a report matched by meaning to an open item: in the background, after Auri answers
 MAX_SUMMARY_CHARS = 100
 MAX_AREA_CHARS = 40
 MAX_DETAILS_CHARS = 300
@@ -324,33 +327,42 @@ class AuriIssues:
             return {"retry": "summary is required: what's wrong, in a few words."}
         room, more = clean(area, MAX_AREA_CHARS), clean(details, MAX_DETAILS_CHARS)
         options = self.entry.options
+        tz = dt_util.get_default_time_zone()
+        now = dt_util.now().astimezone(tz)
         record: dict[str, Any] | None = None
         ref = ""
         # Before a stay's check-in, whoever is here in guest mode isn't its guests (a cleaner, the household while
         # presence is wrong): not blamed on them, not in their stay's summary, and the household hears of it at once.
         between = guest and stay_not_started(options)
         if between:
-            label = stay_label(options, dt_util.get_default_time_zone())  # "Dec 23–27", or "from Dec 23"
+            label = stay_label(options, tz)  # "Dec 23–27", or "from Dec 23"
             booking = clean(options.get(CONF_BOOKING_ID), 40)
             # Unlike the stay's own ref ("Dec 23–27, booking B"), so its guests reporting it too still add a line.
             ref = (f"before the {label} stay" if "–" in label else f"before the stay {label}") + (
                 f" (booking {booking})" if booking else ""
             )
-            source = f"Reported between stays, {ref}"
+            source = f"Reported between stays on {_day(now)}, {ref}"
         elif guest:
             record = self._record(options)
             ref = self._ref(record)
-            when = "at check-out" if in_ask_window(options, dt_util.now(), dt_util.get_default_time_zone()) else "during their stay"
-            source = f"Reported by the guests {when}" + (f" ({ref})" if ref else "")
+            when = "when Auri asked before check-out" if in_ask_window(options, dt_util.now(), tz) else "during their stay"
+            source = f"Reported by the guests on {_day(now)}, {when}" + (f" ({ref})" if ref else "")
         else:
             source = "Added by the household"
         async with self._lock:
+            new = self.items.find_open(text) is None
             line, item = self._add(text, room, more, source, ref)
             if record is not None and line is not None:
                 record["added"].append(line)
                 self._save()
         photo_ids = [str(p) for p in photos or [] if str(p or "").strip()] if isinstance(photos, list) else []
-        await self._async_attach_chat_photos(item, photo_ids)
+        if new and guest and self._api is not None and any(other.id != item.id for other in self.items.open_items()):
+            # Maybe an open item in other words: asked after Auri answers (about 2 s), never holding the reply up.
+            self.hass.async_create_background_task(
+                self._async_match(item, text, room, more, source, ref, record, line, photo_ids), "hey_auri_client issue match"
+            )
+        else:
+            await self._async_attach_chat_photos(item, photo_ids)
         result: dict[str, Any] = {"success": True}
         what = _item_line(text, room)
         if between and (urgent or line is not None):
@@ -365,6 +377,47 @@ class AuriIssues:
                 message=f"{what}." + (f" {more}" if more else "") + (f" Stay {ref}." if ref else ""),
             )
         return result
+
+    async def _async_match(
+        self, item: Item, text: str, room: str, more: str, source: str, ref: str,
+        record: dict[str, Any] | None, line: str | None, photo_ids: list[str],
+    ) -> None:
+        """A new report that may be an open item in other words: if Hey Auri says it's the same problem, the report
+        goes on that item as a line (with its photos) and the new item goes. Unreachable or unsure: it stays new."""
+        from .memory.api import MemoryApiError  # noqa: PLC0415 (memory.api imports the cloud client)
+
+        listed = [other for other in self.items.open_items() if other.id != item.id][:MAX_LISTED]
+        said = _item_line(text, room) + (f". {more}" if more else "")
+        answer: dict[str, Any] = {}
+        try:
+            answer = await asyncio.wait_for(
+                self._api.stay_issues(
+                    scope="guest",
+                    language=str(self.hass.config.language or "en"),
+                    stay=str((record or {}).get("label") or ""),
+                    transcript=f"[{dt_util.now().strftime('%H:%M')}] Guest: {said}",
+                    listed=[{"id": index, "summary": other.summary} for index, other in enumerate(listed)],
+                ),
+                MATCH_TIMEOUT_SECONDS,
+            )
+        except (MemoryApiError, HomeAssistantError, TimeoutError) as err:
+            _LOGGER.debug("Couldn't match a report to the open Home Issues items: %s", err)
+        again = [index for index in answer.get("listed_again") or [] if isinstance(index, int) and 0 <= index < len(listed)]
+        async with self._lock:
+            same = listed[again[0]] if again else None
+            if same is not None and self.items.get(same.id) is same and not same.done and self.items.get(item.id) is item:
+                had_stay = bool(ref) and ref in same.description
+                self.items.add_note(same, f"Also: {source}: {said}")
+                await self.items.async_delete(item.id)
+                _LOGGER.info("A report went on the open Home Issues item %r: the same problem", same.summary)
+                if record is not None and line in record["added"]:
+                    record["added"].remove(line)
+                    again_line = f"{_item_line(same.summary, same.room)} (again)"
+                    if not had_stay and again_line not in record["added"]:
+                        record["added"].append(again_line)
+                    self._save()
+                item = same
+        await self._async_attach_chat_photos(item, photo_ids)
 
     @callback
     def add_by_household(self, summary: Any, room: Any = "") -> tuple[str | None, Item] | None:

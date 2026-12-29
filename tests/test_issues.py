@@ -207,7 +207,7 @@ async def test_a_guest_report_goes_on_the_list_with_its_stay(hass: HomeAssistant
     assert answer == {"success": True}
     assert _items(home) == {
         "Shower drips after it's turned off": (
-            "Room: Bathroom\nReported by the guests during their stay (Nov 17–19, booking B1)\nFor about a minute."
+            "Room: Bathroom\nReported by the guests on Nov 18, during their stay (Nov 17–19, booking B1)\nFor about a minute."
         )
     }
 
@@ -279,7 +279,7 @@ async def test_a_problem_reported_between_stays_isnt_blamed_on_the_next_guests(h
 
     assert await home.report(summary="Dishwasher doesn't drain", area="Kitchen") == {"success": True, "host_notified": True}
     assert _items(home) == {
-        "Dishwasher doesn't drain": "Room: Kitchen\nReported between stays, before the Nov 20–22 stay (booking B2)"
+        "Dishwasher doesn't drain": "Room: Kitchen\nReported between stays on Nov 18, before the Nov 20–22 stay (booking B2)"
     }
     # The household hears at once, not urgent or not: no stay's summary will carry it.
     message = "Dishwasher doesn't drain (Kitchen). Reported in guest mode before the Nov 20–22 stay (booking B2)."
@@ -293,7 +293,7 @@ async def test_a_problem_reported_between_stays_isnt_blamed_on_the_next_guests(h
     # The guests finding it too still adds their line.
     home.freezer.move_to("2026-11-21T10:00:00-07:00")
     assert await home.report(summary="Dishwasher doesn't drain") == {"success": True}
-    assert "\nAlso: Reported by the guests during their stay (Nov 20–22, booking B2)" in _items(home)["Dishwasher doesn't drain"]
+    assert "\nAlso: Reported by the guests on Nov 21, during their stay (Nov 20–22, booking B2)" in _items(home)["Dishwasher doesn't drain"]
     assert home.issues._stays["booking:B2"]["added"] == ["Dishwasher doesn't drain (again)"]  # noqa: SLF001
 
 
@@ -403,7 +403,7 @@ async def test_auri_asks_once_at_check_out_and_the_answer_goes_on_the_list(hass:
     )
     await say(agent, "The bedroom lamp doesn't work")
     assert client.payloads[1]["tool_results"][0]["result"] == {"success": True}
-    assert "Reported by the guests at check-out (Nov 17–19, booking B1)" in _items(home)["Lamp in the bedroom doesn't turn on"]
+    assert "Reported by the guests on Nov 18, when Auri asked before check-out (Nov 17–19, booking B1)" in _items(home)["Lamp in the bedroom doesn't turn on"]
 
 
 # ── after the stay ─────────────────────────────────────────────────────────
@@ -414,6 +414,8 @@ async def test_the_pass_adds_what_was_mentioned_and_tells_the_household(hass: Ho
     # Open from an earlier stay.
     home.issues.items.add("TV remote missing", "", ["Reported by the guests during their stay (Nov 10–12, booking B0)"])
     await home.report(summary="Shower drips", area="Bathroom")
+    await hass.async_block_till_done(wait_background_tasks=True)  # its match: not the remote (the fake says none)
+    home.api.calls.clear()
     home.api.answer = {
         "issues": [
             {"summary": "Dishwasher leaves dishes dirty", "area": "Kitchen", "details": ""},
@@ -644,3 +646,75 @@ async def test_items_and_their_attachments_survive_a_restart(hass: HomeAssistant
     (kept,) = again.items.items()
     assert (kept.summary, kept.room, kept.done, len(kept.attachments)) == ("Cracked tile", "Bathroom", True, 1)
     assert again.items.file_path(kept, kept.attachments[0]).is_file()
+
+
+# ── the same problem in other words ──────────────────────────────────────────
+
+
+async def test_a_report_in_other_words_goes_on_the_open_item(hass: HomeAssistant, home) -> None:
+    """The user's hub, Dec 23: "Bathroom fan is very loud" became a second item beside the earlier stay's "Bathroom
+    fan makes a strange noise". Now the report is matched by meaning and goes on that item as a dated line."""
+    await home.hosting()
+    home.issues.items.add("Bathroom fan makes a strange noise", "bathroom", ["Reported by the guests during their stay (Nov 10–12, booking B0)"])
+    home.api.answer = {"issues": [], "listed_again": [0]}
+
+    assert await home.report(summary="Bathroom fan is very loud", area="bathroom") == {"success": True}
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    (call,) = home.api.calls
+    assert call["listed"] == [{"id": 0, "summary": "Bathroom fan makes a strange noise"}]
+    assert call["transcript"].endswith("Guest: Bathroom fan is very loud (bathroom)") and call["stay"] == "Nov 17–19"
+    items = _items(home)
+    assert set(items) == {"Bathroom fan makes a strange noise"}
+    assert items["Bathroom fan makes a strange noise"].endswith(
+        "\nAlso: Reported by the guests on Nov 18, during their stay (Nov 17–19, booking B1): Bathroom fan is very loud (bathroom)"
+    )
+    (record,) = home.issues._stays.values()  # noqa: SLF001
+    assert record["added"] == ["Bathroom fan makes a strange noise (bathroom) (again)"]  # for the stay's summary
+
+
+async def test_a_different_problem_stays_an_item_of_its_own(hass: HomeAssistant, home) -> None:
+    await home.hosting()
+    home.issues.items.add("Kitchen is leaking", "kitchen", ["Reported by the guests during their stay (Nov 10–12, booking B0)"])
+
+    await home.report(summary="Shower is leaking", area="bathroom")
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert len(home.api.calls) == 1
+    assert set(_items(home)) == {"Kitchen is leaking", "Shower is leaking"}
+    (record,) = home.issues._stays.values()  # noqa: SLF001
+    assert record["added"] == ["Shower is leaking (bathroom)"]
+
+
+async def test_the_reply_never_waits_for_the_match_and_hey_auri_down_keeps_the_report(hass: HomeAssistant, home) -> None:
+    await home.hosting()
+    home.issues.items.add("Kitchen is leaking", "kitchen", ["Reported by the guests during their stay (Nov 10–12, booking B0)"])
+    asked = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_then_down(**fields):
+        asked.set()
+        await release.wait()
+        from custom_components.hey_auri_client.memory.api import MemoryApiError  # noqa: PLC0415
+
+        raise MemoryApiError("Hey Auri can't be reached", status_code=503)
+
+    home.api.stay_issues = slow_then_down
+
+    assert await home.report(summary="Kitchen sink is leaking", area="kitchen") == {"success": True}
+    await asked.wait()
+    assert "Kitchen sink is leaking" in _items(home)  # on the list while Hey Auri thinks
+
+    release.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert set(_items(home)) == {"Kitchen is leaking", "Kitchen sink is leaking"}
+
+
+async def test_nothing_is_asked_when_no_other_item_is_open(hass: HomeAssistant, home) -> None:
+    await home.hosting()
+
+    await home.report(summary="Shower drips", area="Bathroom")
+    await home.report(summary="Shower drips", area="Bathroom")  # the same words: matched without asking
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert home.api.calls == [] and set(_items(home)) == {"Shower drips"}
