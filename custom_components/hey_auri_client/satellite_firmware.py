@@ -49,7 +49,7 @@ signed file serves every satellite. Its answer names the fleet manifest (the fil
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
@@ -322,14 +322,16 @@ class SatelliteFirmware:
         busy: Callable[[], bool],
         fleet: dict[str, Any] | None = None,
         passwords: Callable[[], Awaitable[dict[str, str]]] | None = None,
+        only: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """Put `target` on every satellite that hasn't got it. `busy` says the household needs the hub now.
 
         `fleet` is /hub/update's satellite_firmware for a fleet version (with `manifest`); `passwords` asks Hey
-        Auri for the satellites' own setup passwords (POST /hub/satellite-setup)."""
+        Auri for the satellites' own setup passwords (POST /hub/satellite-setup). `only` (assist_satellite entity
+        IDs) limits the run to those satellites: a later try the same night for the ones that were busy."""
         async with self._lock:
             try:
-                return await self._async_run(target, busy, fleet, passwords)
+                return await self._async_run(target, busy, fleet, passwords, only)
             finally:
                 if (files := get_files(self.hass)) is not None:
                     files.release()
@@ -341,6 +343,7 @@ class SatelliteFirmware:
         busy: Callable[[], bool],
         fleet: dict[str, Any] | None,
         passwords: Callable[[], Awaitable[dict[str, str]]] | None,
+        only: Collection[str] | None = None,
     ) -> dict[str, Any]:
         if target != self._target:
             self._failures = {}  # a new version gets its own tries
@@ -356,6 +359,8 @@ class SatelliteFirmware:
                 return {"result": "no_manifest", "version": target}
         results: dict[str, str] = {}
         for satellite in find_satellites(self.hass):
+            if only is not None and satellite.satellite_entity_id not in only:
+                continue
             if source is None:
                 results[satellite.satellite_entity_id] = await self._async_one(satellite, target, busy)
             else:

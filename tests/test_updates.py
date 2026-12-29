@@ -12,9 +12,10 @@ import pytest
 
 pytest.importorskip("pytest_homeassistant_custom_component.common")
 
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service  # noqa: E402
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed, async_mock_service  # noqa: E402
 
 from homeassistant.core import HomeAssistant, ServiceCall  # noqa: E402
+from homeassistant.util import dt as dt_util  # noqa: E402
 
 from custom_components.hey_auri_client.const import CONF_CLIENT_ID, CONF_SHARED_SECRET, DOMAIN  # noqa: E402
 from custom_components.hey_auri_client.memory.config import CONF_MEMORY_DAY_BOUNDARY_HOUR  # noqa: E402
@@ -240,6 +241,98 @@ async def test_what_was_asked_survives_a_restart(hass: HomeAssistant, make) -> N
     again.async_stop()
 
     assert again.summary() == {"update_status": "pending", "update_target": "v0.2.7", **FIRMWARE_OFF}
+
+
+# ── a busy night: tried again that night, and a new minute every night ─────────────────────────
+
+
+async def _later(hass: HomeAssistant, freezer, minutes: int) -> None:
+    freezer.tick(timedelta(minutes=minutes))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+
+async def test_each_night_runs_at_a_new_minute(hass: HomeAssistant, make, monkeypatch) -> None:
+    """One fixed minute could sit under a daily alarm every night; a new one each night can't."""
+    updater, *_ = await make(None)
+    planned: list = []
+    monkeypatch.setattr(updates, "async_track_point_in_time", lambda _hass, _action, at: planned.append(at) or (lambda: None))
+    minutes = iter([7, 20, 22, 41])
+    monkeypatch.setattr(updates.random, "randint", lambda low, high: next(minutes))
+
+    updater.async_schedule()
+    await updater._async_nightly(planned[0])
+
+    first, second = planned
+    assert (first.hour, first.minute, first.second) == (3, 7, 20)
+    assert (second.hour, second.minute, second.second) == (3, 22, 41)
+    assert second.date() == first.date() + timedelta(days=1)
+
+
+async def test_a_busy_night_is_tried_again_ten_minutes_later(hass: HomeAssistant, make, freezer) -> None:
+    freezer.move_to("2027-01-05 03:05:00-08:00")
+    updater, backend, marketplace, restarts = await make("v0.2.7")
+    hass.states.async_set("assist_satellite.kitchen", "responding")
+
+    await updater._async_nightly(dt_util.now())
+    assert marketplace.installs == []
+
+    hass.states.async_set("assist_satellite.kitchen", "idle")  # the conversation ended
+    await _later(hass, freezer, 10)
+
+    assert [install["version"] for install in marketplace.installs] == ["v0.2.7"] and len(restarts) == 1
+    assert backend.asked == 1  # the night's answer is used again; Hey Auri isn't asked twice
+
+
+async def test_still_busy_near_memorys_night_job_waits_for_the_next_night(hass: HomeAssistant, make, freezer) -> None:
+    freezer.move_to("2027-01-05 03:29:00-08:00")
+    updater, _backend, marketplace, _restarts = await make("v0.2.7")
+    hass.states.async_set("assist_satellite.kitchen", "responding")
+
+    await updater._async_nightly(dt_util.now())
+    await _later(hass, freezer, 10)  # 03:39: still busy
+    await _later(hass, freezer, 10)  # 03:49: still busy, and the last try (04:00's night job is next)
+    hass.states.async_set("assist_satellite.kitchen", "idle")
+    await _later(hass, freezer, 10)
+
+    assert marketplace.installs == [] and updater._retry_unsub is None
+    assert updater.summary()["update_status"] == "pending"  # busy is never a failed night
+
+
+async def test_only_the_busy_satellites_are_tried_again(hass: HomeAssistant, make, freezer, monkeypatch) -> None:
+    """A satellite that failed isn't tried again the same night: that would count it twice."""
+    freezer.move_to("2027-01-05 03:10:00-08:00")
+    updater, *_ = await make(None)
+    runs: list = []
+    outcomes = iter([
+        {"bedroom": "installed", "kitchen": "busy", "office": "failed_tonight"},
+        {"kitchen": "installed"},
+    ])
+
+    async def run(target, busy, fleet=None, passwords=None, only=None):
+        runs.append((only, passwords is not None))
+        return {"result": "done", "version": "1.1.3", "satellites": next(outcomes)}
+
+    monkeypatch.setattr(updater.firmware, "async_run", run)
+
+    await updater._async_nightly(dt_util.now())
+    await _later(hass, freezer, 10)
+    await _later(hass, freezer, 10)
+
+    assert runs == [(None, True), (["kitchen"], False)]  # the passwords are written on the first run only
+
+
+async def test_the_check_for_update_action_isnt_tried_again(hass: HomeAssistant, make, freezer) -> None:
+    freezer.move_to("2027-01-05 03:10:00-08:00")
+    updater, _backend, marketplace, _restarts = await make("v0.2.7")
+    updater._stop_nightly()  # only the action's run: the night's own run could fall in these 10 minutes
+    hass.states.async_set("assist_satellite.kitchen", "responding")
+
+    assert (await updater.async_check())["result"] == "busy"
+    hass.states.async_set("assist_satellite.kitchen", "idle")
+    await _later(hass, freezer, 10)
+
+    assert marketplace.installs == []
 
 
 @pytest.mark.parametrize(("options", "hour"), [({}, 3), ({CONF_MEMORY_DAY_BOUNDARY_HOUR: 6}, 5), ({CONF_MEMORY_DAY_BOUNDARY_HOUR: 0}, 23)])

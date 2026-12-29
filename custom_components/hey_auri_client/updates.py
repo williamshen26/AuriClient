@@ -1,7 +1,7 @@
 """Hey Auri Client updates itself on hubs Auri set up: to the version a manager approved, at night.
 
 Once a night, at a random minute in the first half of the hour before memory's night job (03:00
-to 03:30 with the default day boundary of 04:00), the client asks Hey Auri which version it
+to 03:30 with the default day boundary of 04:00; a new minute each night), the client asks Hey Auri which version it
 should run (POST /hub/update). The answer depends on the account: hubs Auri set up are in the
 "try first" or "everyone" group, and every other account (a DIY customer, a test hub whose code is
 copied by hand) gets no version, so nothing happens there.
@@ -13,8 +13,10 @@ is the only way back. Without a finished backup, nothing is installed that night
 after 45 minutes (a big one uploading off-site) is left to finish, never cancelled. Then it installs that
 version through Home Assistant's Marketplace (its update entity, update.install with the version: a
 release tag such as v0.2.7) and restarts Home Assistant, which the new code needs. Nothing restarts when nothing was
-installed. It waits for a later night while a voice satellite is in a conversation or an alarm
-rings within 15 minutes, and gives up
+installed. While a voice satellite is in a conversation or an alarm rings within 15 minutes, it
+tries again every 10 minutes that night (only what was busy: the client, or those satellites) until
+10 minutes before memory's night job, then waits for the next night; busy never counts as failed. It
+gives up
 on a version after 3 failed nights; Auri staff see that on their Hubs to check list (the security
 summary's update_status).
 
@@ -32,7 +34,7 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, State, callback
-from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.event import async_call_later, async_track_point_in_time
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -57,6 +59,9 @@ BACKUP_TIMEOUT = timedelta(minutes=45)
 BUSY_SATELLITE_STATES = frozenset({"listening", "processing", "responding"})
 # No restart this long before an alarm: Home Assistant and the satellites might not be back in time.
 ALARM_QUIET_BEFORE = timedelta(minutes=15)
+# A busy night is tried again this often, until this long before memory's night job.
+RETRY_EVERY = timedelta(minutes=10)
+RETRY_UNTIL_BEFORE_NIGHT_JOB = timedelta(minutes=10)
 _ASK_TIMEOUT_SECONDS = 20
 _STORAGE_VERSION = 1
 _STORAGE_KEY = f"{DOMAIN}_updates"
@@ -109,6 +114,9 @@ class AutoUpdater:
         self._target: str | None = None
         self._failures = 0
         self._unsub: Callable[[], None] | None = None
+        self._retry_unsub: Callable[[], None] | None = None
+        # The night's answer from Hey Auri, for its later tries.
+        self._answer: dict[str, Any] | None = None
         self._running = asyncio.Lock()
         self.firmware = SatelliteFirmware(hass)
 
@@ -126,13 +134,16 @@ class AutoUpdater:
     def async_schedule(self) -> None:
         """Every night at a random minute of the first half of the hour before memory's night job."""
         self._stop_nightly()
-        self._unsub = async_track_time_change(
-            self.hass,
-            self._async_nightly,
-            hour=update_hour(dict(self.entry.options)),
-            minute=random.randint(0, 29),
-            second=random.randint(0, 59),
-        )
+        self._schedule_after(dt_util.now())
+
+    @callback
+    def _schedule_after(self, after: datetime) -> None:
+        """The next night's run after `after`, at a new random minute (so one alarm can't block every night)."""
+        at = after.replace(hour=update_hour(dict(self.entry.options)), minute=random.randint(0, 29),
+                           second=random.randint(0, 59), microsecond=0)
+        if at <= after:
+            at += timedelta(days=1)
+        self._unsub = async_track_point_in_time(self.hass, self._async_nightly, at)
 
     @callback
     def async_stop(self) -> None:
@@ -144,9 +155,54 @@ class AutoUpdater:
         if self._unsub is not None:
             self._unsub()
             self._unsub = None
+        self._stop_retry()
 
-    async def _async_nightly(self, _now: datetime) -> None:
-        await self.async_check()
+    @callback
+    def _stop_retry(self) -> None:
+        if self._retry_unsub is not None:
+            self._retry_unsub()
+            self._retry_unsub = None
+
+    async def _async_nightly(self, now: datetime) -> None:
+        self._stop_nightly()
+        self._schedule_after(now.replace(minute=59, second=59))  # tomorrow
+        self._plan_retry(await self.async_check())
+
+    def _night_job_starts(self, now: datetime) -> datetime:
+        """The start of memory's night job after `now`: the hour after the update's."""
+        at = now.replace(hour=update_hour(dict(self.entry.options)), minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        return at if at > now else at + timedelta(days=1)
+
+    @callback
+    def _plan_retry(self, result: dict[str, Any]) -> None:
+        """What was busy (the client's update, satellites) is tried again in 10 minutes, if the night has room."""
+        client = result.get("result") == "busy"
+        firmware = result.get("firmware") or {}
+        satellites = [entity_id for entity_id, outcome in (firmware.get("satellites") or {}).items() if outcome == "busy"]
+        if not client and not satellites:
+            return
+        now = dt_util.now()
+        if now + RETRY_EVERY > self._night_job_starts(now) - RETRY_UNTIL_BEFORE_NIGHT_JOB:
+            _LOGGER.info("Still busy at the end of the night: the update waits for the next night")
+            return
+        _LOGGER.info("Busy now: the update is tried again in %s minutes", int(RETRY_EVERY.total_seconds() // 60))
+
+        async def _retry(_now: datetime) -> None:
+            self._retry_unsub = None
+            self._plan_retry(await self._async_retry(client, satellites))
+
+        self._retry_unsub = async_call_later(self.hass, RETRY_EVERY, _retry)
+
+    async def _async_retry(self, client: bool, satellites: list[str]) -> dict[str, Any]:
+        """A later try the same night: only what was busy, with the night's answer (Hey Auri isn't asked again)."""
+        async with self._running:
+            if self._answer is None:
+                return {}
+            try:
+                return await self._async_apply(self._answer, client=client, satellites=satellites)
+            except Exception:  # noqa: BLE001 (an update must never break the integration)
+                _LOGGER.exception("Couldn't try the Hey Auri Client update again")
+                return {}
 
     def summary(self) -> dict[str, Any]:
         """For the hub's security summary: update_status and update_target, and the satellites' firmware."""
@@ -188,17 +244,30 @@ class AutoUpdater:
             self._failures = 0  # a new version gets its own tries
         self._asked, self._target = True, target
         await self._async_save()
+        self._answer = answer
+        return await self._async_apply(answer)
 
-        satellite_firmware = answer.get("satellite_firmware") or {}
-        firmware_target = str(satellite_firmware.get("version") or "") or None
-        try:
-            firmware = await self.firmware.async_run(
-                firmware_target, self._busy, fleet=satellite_firmware, passwords=self._async_satellite_passwords
-            )
-        except Exception:  # noqa: BLE001 (the satellites never stop the client's own update)
-            _LOGGER.exception("Couldn't update the satellites' firmware")
-            firmware = {"result": "error"}
-        return {**await self._async_client_update(target), "firmware": firmware}
+    async def _async_apply(
+        self, answer: dict[str, Any], *, client: bool = True, satellites: list[str] | None = None
+    ) -> dict[str, Any]:
+        """The satellites' firmware, then the client's own update. `client` False and `satellites` (entity IDs)
+        are a later try the same night: only those parts, and the satellites' passwords aren't asked again."""
+        result: dict[str, Any] = {}
+        if satellites is None or satellites:
+            satellite_firmware = answer.get("satellite_firmware") or {}
+            firmware_target = str(satellite_firmware.get("version") or "") or None
+            try:
+                firmware = await self.firmware.async_run(
+                    firmware_target, self._busy, fleet=satellite_firmware,
+                    passwords=self._async_satellite_passwords if satellites is None else None, only=satellites,
+                )
+            except Exception:  # noqa: BLE001 (the satellites never stop the client's own update)
+                _LOGGER.exception("Couldn't update the satellites' firmware")
+                firmware = {"result": "error"}
+            result["firmware"] = firmware
+        if client:
+            result = {**await self._async_client_update(self._target), **result}
+        return result
 
     async def _async_satellite_passwords(self) -> dict[str, str]:
         """The hub's satellites' own setup passwords (fleet firmware), by satellite ID. Never logged."""
