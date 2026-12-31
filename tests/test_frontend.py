@@ -147,6 +147,15 @@ def test_the_home_issues_page_shows_words_as_text_and_only_to_administrators():
     assert "/api/hey_auri_client/issues" in source and "fetchWithAuth" in source
 
 
+def test_the_checks_tab_draws_its_qr_codes_without_html():
+    # Home checks (checks_panel.py): a check link's QR code comes from the generator the session card already loads on
+    # every page, drawn square by square (checked in headless Chrome against a stand-in hub, 2026-12-30).
+    source = (WWW / "auri-issues.js").read_text(encoding="utf-8")
+    assert 'const AURI_CHECKS_WS = "hey_auri_client/checks";' in source
+    assert "globalThis.auriQrcode" in source and "qr.isDark(row, col)" in source
+    assert "globalThis.auriQrcode = qrcode;" in (WWW / "session-qr-card.js").read_text(encoding="utf-8")
+
+
 def test_the_chat_keeps_the_persons_words_as_text_and_steps_aside_for_an_older_copy():
     source = (WWW / "auri-chat.js").read_text(encoding="utf-8")
     for name in ("auri-chat", "auri-chat-panel", "auri-chat-card"):

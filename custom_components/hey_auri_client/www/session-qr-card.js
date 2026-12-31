@@ -2312,6 +2312,9 @@ var qrcode = function() {
     return qrcode;
 }));
 
+// The same generator for the Home issues panel's check links (auri-issues.js), without a second copy.
+globalThis.auriQrcode = qrcode;
+
 // =============================================================================
 // auri-session-qr-card: renders an entity's state as a QR code, updating live.
 // =============================================================================

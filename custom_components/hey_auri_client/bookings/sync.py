@@ -36,7 +36,7 @@ from ..const import (
 )
 from ..memory.guest import CHECK_OUT_GRACE
 from .calendar import Booking, CalendarError, bookings_only_feed, fetch_calendar, link_fingerprint, parse_bookings
-from .schedule import apply, choose, current_stay, following, parse_option_time, parse_time_of_day
+from .schedule import Stay, apply, choose, current_stay, following, parse_option_time, parse_time_of_day, stay_for
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,6 +85,16 @@ class BookingSync:
     @property
     def url(self) -> str:
         return str(self.entry.options.get(CONF_BOOKING_CALENDAR_URL) or "").strip()
+
+    def stays(self) -> list[Stay]:
+        """The calendar's bookings as stays, as last read (the host's usual times where it gives dates only); none
+        without a calendar. For home checks (checks.py): a cleaner's link opens between stays."""
+        if not self._bookings:
+            return []
+        check_in_time, check_out_time = usual_times(self.entry.options)
+        tz = dt_util.get_default_time_zone()
+        return [stay_for(booking, check_in_time=check_in_time, check_out_time=check_out_time, tz=tz)
+                for booking in self._bookings]
 
     def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
         self._listeners.append(listener)

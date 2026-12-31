@@ -31,6 +31,7 @@ from .const import (
     DATA_ALARMS,
     DATA_CALENDARS,
     DATA_BOOKINGS,
+    DATA_CHECKS,
     DATA_ISSUES,
     DATA_MEMORY,
     DATA_SKILL_GUESS,
@@ -45,6 +46,7 @@ from .const import (
     ROOT_RUNTIME,
     RUNTIME_ALARMS,
     RUNTIME_CALENDARS,
+    RUNTIME_CHECKS,
     RUNTIME_ISSUES,
 )
 from .conversation.custom_services.timer_services import RUNTIME_TIMERS
@@ -54,6 +56,8 @@ from .chat_voice import async_register as async_register_chat_voice
 from .issues_panel import async_register as async_register_issues_panel
 from .dashboards import async_setup_dashboards
 from .frontend import async_register_frontend_resources
+from .checks import AuriChecks
+from .checks_panel import async_register as async_register_checks_panel
 from .issues import AuriIssues
 from .pictures import EXPIRY_INTERVAL as PICTURE_EXPIRY_INTERVAL, async_expire_pictures
 from .pictures import async_register_view as async_register_pictures_view
@@ -106,6 +110,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async_register_chat_voice(hass)
     # The Home issues page's commands, its photo and video uploads, and their links (issues_panel.py).
     async_register_issues_panel(hass)
+    # Its Checks tab: the commands and the copied videos' links (checks_panel.py).
+    async_register_checks_panel(hass)
     # The approved satellite firmware, served to the hub's satellites over plain HTTP (satellite_files.py).
     async_register_satellite_files(hass)
 
@@ -217,6 +223,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Fix for me: every answer says when the account's repairs last changed; the hub then fetches their statuses.
     agent.client.on_repairs_changed = issues.repairs.note_changed
     memory.before_guest_erase = issues.async_before_guest_erase
+    # Home checks (checks.py): cleaners' and the owner's checks on Hey Auri's check page, synced every few minutes;
+    # their findings wait for the owner's review in the Home issues panel. The stays keep cleaners' links closed during them.
+    checks = AuriChecks(hass, entry, issues=issues, client=lambda: agent.client, stays=bookings.stays)
     client_version = str(integration.version or "unknown")
 
     data = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
@@ -231,11 +240,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data[DATA_ALARMS] = alarms
     data[DATA_CALENDARS] = calendars
     data[DATA_ISSUES] = issues
+    data[DATA_CHECKS] = checks
     runtime = hass.data[DOMAIN].setdefault("runtime", dict(ROOT_RUNTIME))
     runtime[RUNTIME_TIMERS] = timers
     runtime[RUNTIME_ALARMS] = alarms
     runtime[RUNTIME_CALENDARS] = calendars
     runtime[RUNTIME_ISSUES] = issues
+    runtime[RUNTIME_CHECKS] = checks
 
     # Connects in the background; conversations work (without memory) meanwhile.
     await memory.async_start()
@@ -252,10 +263,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await calendars.async_start()
         # Once Home Assistant runs: an old Local To-do "Home Issues" (before 0.3.0) is loaded by then, to move its items.
         await issues.async_start()
+        # After Home issues: a check's findings become its items. Syncs in the background.
+        await checks.async_start()
 
     entry.async_on_unload(async_at_started(hass, _async_start_calendars))
     entry.async_on_unload(calendars.async_stop)
     entry.async_on_unload(issues.async_stop)
+    entry.async_on_unload(checks.async_stop)
 
     async def _async_check_logins(hass: HomeAssistant) -> None:
         await async_update_logins_issue(hass, entry)
@@ -423,6 +437,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     issues: AuriIssues | None = data.get(DATA_ISSUES)
     if issues is not None and runtime.get(RUNTIME_ISSUES) is issues:
         runtime.pop(RUNTIME_ISSUES)
+    checks: AuriChecks | None = data.get(DATA_CHECKS)
+    if checks is not None and runtime.get(RUNTIME_CHECKS) is checks:
+        runtime.pop(RUNTIME_CHECKS)
     ha_conversation.async_unset_agent(hass, entry)
     bookings: BookingSync | None = data.get(DATA_BOOKINGS)
     if bookings is not None:

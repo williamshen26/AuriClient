@@ -236,6 +236,9 @@ RUNTIME_CALENDARS = "auri_calendars"
 # The Home Issues list (issues.py): guests' reports of problems with the home, for the household.
 DATA_ISSUES = "issues"
 RUNTIME_ISSUES = "auri_issues"
+# Home checks (checks.py): the hub's side of the check page's sessions, for the Home issues panel's Checks tab.
+DATA_CHECKS = "checks"
+RUNTIME_CHECKS = "auri_checks"
 
 # The Home Assistant account Auri support signs in with (a user id), set under Auri support in
 # the options. Unset: no account is treated as Auri support's.

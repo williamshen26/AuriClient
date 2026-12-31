@@ -43,8 +43,9 @@ HUB_PATH = "/hub/repairs/"
 ACTIVE = ("pending", "approved", "scheduled", "in_progress")
 OWNER_ACTIONS = ("cancel", "resolved", "reopen")
 UPLOAD_TIMEOUT_SECONDS = 600
-# Who reported a problem and when (a guest, a stay, a booking code): kept on the hub, never sent.
-_PROVENANCE = re.compile(r"^(Reported |Mentioned |Added by the household|Also: )")
+# Who reported a problem and when (a guest, a stay, a booking code, the cleaner whose home check found it): kept on
+# the hub, never sent.
+_PROVENANCE = re.compile(r"^(Reported |Mentioned |Added by the household|Also: |Found in the home check)")
 
 
 class RepairRequestError(Exception):

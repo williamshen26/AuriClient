@@ -9,6 +9,9 @@
 // Phase 2, Fix for me: tick problems, check what Hey Auri gets (leave photos or videos out, the contact details and
 // the address), send; then each problem shows its repair's status (the Repairs tab lists them), and the owner can
 // cancel it before it's booked, say it's fixed, or reopen it. The hub's side is issue_repairs.py.
+// Home checks (plan auri-home-checks.md, Phase 3, 2026-12-30): the Checks tab, once the home has them. The owner's own
+// check link, cleaners' links, the rooms' references; each check's findings with a still and a clip, to put on the
+// list (new, or added to an item) or not; the videos by room. The hub's side is checks.py and checks_panel.py.
 
 const AURI_ISSUES_WS = "hey_auri_client/issues";
 const AURI_ISSUES_API = "/api/hey_auri_client/issues";
@@ -45,6 +48,7 @@ const AURI_ISSUES_TEXT = {
   cut: (s) => `Cut to the first ${s} seconds`,
   uploading: (name, pct) => `Sending ${name}: ${pct}%`,
   fromGuest: "From the guests",
+  fromCheck: "From a home check",
   notReady: "Home issues isn't ready yet.",
   uploadFailed: (name, why) => `${name} wasn't added: ${why}`,
   tooBig: (mb) => `it's over ${mb} MB`,
@@ -85,6 +89,161 @@ const AURI_ISSUES_TEXT = {
 };
 
 const AURI_REPAIR_ACTIVE = ["pending", "approved", "scheduled", "in_progress"];
+
+// Home checks (plan auri-home-checks.md, Phase 3): the Checks tab. The hub's side is checks.py and checks_panel.py.
+const AURI_CHECKS_WS = "hey_auri_client/checks";
+const AURI_CHECKS_TEXT = {
+  tab: (n) => (n ? `Checks (${n})` : "Checks"),
+  loading: "Asking Hey Auri…",
+  off: "Home checks aren't on for this home.",
+  behind: (why) => `Not up to date: ${why}`,
+  gone: "That check isn't on the hub any more.",
+  loadFailed: "That couldn't be loaded.",
+  tryAgain: "Try again",
+  title: "Check the home",
+  left: (n) => `${n} check${n === 1 ? "" : "s"} left this month`,
+  start: "Start a check",
+  startHint: "On your phone: film each room, and Hey Auri compares it with the room's reference. A room without one gets its reference filmed first.",
+  openPage: "Open the check page",
+  until: (time) => `This link works until ${time}.`,
+  scan: "Or scan it with your phone's camera.",
+  done: "Done",
+  cleaners: "Cleaners",
+  references: "References",
+  toReview: "To review",
+  underWay: "Under way",
+  reviewed: (n) => `Reviewed (${n})`,
+  none: "No checks yet. Add a cleaner, or start a check yourself.",
+  reviewCount: (n) => `${n} to review`,
+  state: { open: "Under way", checking: "Being compared", followup: "Results in", done: "Done" },
+  reference: "Reference",
+  copying: "Copying the videos to the hub…",
+  copyFailed: (why) => `The videos couldn't be copied to the hub${why ? ` (${why})` : ""}.`,
+  expired: "Hey Auri keeps a check's videos for 7 days: what was copied to the hub is here.",
+  partFailed: "Part of this check couldn't be compared with the reference.",
+  found: "What the check found",
+  nothing: "The check found nothing to review.",
+  kinds: { missing: "Missing", added: "New", damage: "Damage", stain: "Stain", moved: "Moved", reported: "Said" },
+  lowConfidence: "Not sure",
+  confirmed: "A closer photo confirmed it",
+  cleared: "A closer photo showed it's fine",
+  said: "Said during the check",
+  at: (time, video) => (video === 1 ? `Reference, ${time}` : time),
+  closerPhoto: "Closer photo",
+  newItem: "New item",
+  addTo: "Add to an item",
+  notIssue: "Not an issue",
+  pickItem: "Add it to",
+  add: "Add",
+  addedNew: "On Home issues",
+  addedTo: (summary) => (summary ? `Added to: ${summary}` : "Added to an item"),
+  notAnIssue: "Not an issue",
+  change: "Change",
+  openItem: "Open",
+  knownAgain: "Already on Home issues, seen again",
+  asked: "What Auri asked for",
+  answered: "Answered",
+  notAnswered: "Not answered",
+  watch: "Watch the check",
+  today: "Today",
+  theReference: "Reference",
+  newReference: "Make this the new reference",
+  newReferenceHint: "If today's video shows a room as it should be, it can become the room's reference.",
+  newReferenceSure: (room) => `Replace the reference for ${room} with today's video?`,
+  referenceQueued: (room) => `Saving the new reference for ${room}…`,
+  replace: "Yes, replace",
+  missed: "Did the check miss something?",
+  missedHint: "Tell Hey Auri: it learns from what it missed.",
+  missedText: "What it missed",
+  alsoAdd: "Also put it on Home issues",
+  send: "Send",
+  missedSent: "Thanks: Hey Auri has it.",
+  deleteCheck: "Delete this check from the hub",
+  deleteCheckSure: "Delete it and its videos from the hub? What you put on Home issues stays.",
+  cleanersHint:
+    "Each cleaner has a link of their own. It opens a check only between stays, unless Any time is on. It works on the " +
+    "first phone that opens it: another phone needs your OK here.",
+  addCleaner: "Add a cleaner",
+  name: "Name",
+  language: "The language Auri speaks with them",
+  anyTime: "Any time, not only between stays",
+  create: "Make their link",
+  linkFor: (name) => `${name}'s link`,
+  linkOnce: "Send it to them now. It's shown only this once: if it's lost, make a new link.",
+  copy: "Copy",
+  copied: "Copied",
+  share: "Share",
+  email: "Email",
+  emailSubject: "Your home check link",
+  emailBody: (url) =>
+    `Hi,\n\nHere's your link for the home checks after each stay. Open it on the phone you'll use for the checks:\n${url}\n\nIt works on that phone only.`,
+  between: "Between stays",
+  always: "Any time",
+  onPhone: (date) => `On a phone since ${date}`,
+  notOpened: "Not opened yet",
+  allowPhone: "Allow a new phone",
+  phoneAllowed: "The next phone that opens the link can use it.",
+  newLink: "New link",
+  newLinkSure: "Make a new link? The old one stops working.",
+  remove: "Remove",
+  removeSure: (name) => `Remove ${name}? Their link stops working.`,
+  noCleaners: "No cleaners yet.",
+  refsHint: "A reference shows how each room should look: every check is compared with it. To film one, or replace it, start a check and choose the reference.",
+  noRefs: "No references yet. Start a check and film the reference first: each room once, slowly.",
+  savedOn: (date) => `saved ${date}`,
+  deleteRefSure: (room) => `Delete the reference for ${room}? Checks of it can't be compared until a new one is filmed.`,
+  keep:
+    "Help improve home checks: Hey Auri keeps this home's check videos for its own testing, for up to a year. " +
+    "Off: they're deleted from Hey Auri's cloud after 7 days.",
+  languages: [["en", "English"], ["zh", "中文"], ["es", "Español"], ["fr", "Français"], ["pt", "Português"], ["tl", "Tagalog"],
+    ["vi", "Tiếng Việt"], ["ko", "한국어"], ["ja", "日本語"], ["pa", "ਪੰਜਾਬੀ"], ["hi", "हिन्दी"], ["ru", "Русский"]],
+};
+
+function auriChecksDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+}
+
+// A link as a QR code, by the generator session-qr-card.js already loads on every page (null without it). Drawn
+// square by square: nothing on this page goes in as HTML.
+function auriQrCode(text) {
+  const make = globalThis.auriQrcode;
+  if (typeof make !== "function" || !text) {
+    return null;
+  }
+  try {
+    const qr = make(0, "M");
+    qr.addData(text);
+    qr.make();
+    const count = qr.getModuleCount();
+    const margin = 2;
+    const size = count + margin * 2;
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
+    svg.setAttribute("width", "100%");
+    svg.setAttribute("shape-rendering", "crispEdges");
+    const back = document.createElementNS(ns, "rect");
+    back.setAttribute("width", String(size));
+    back.setAttribute("height", String(size));
+    back.setAttribute("fill", "#fff");
+    let squares = "";
+    for (let row = 0; row < count; row += 1) {
+      for (let col = 0; col < count; col += 1) {
+        if (qr.isDark(row, col)) {
+          squares += `M${col + margin},${row + margin}h1v1h-1z`;
+        }
+      }
+    }
+    const dark = document.createElementNS(ns, "path");
+    dark.setAttribute("d", squares);
+    dark.setAttribute("fill", "#000");
+    svg.append(back, dark);
+    return auriIssuesEl("div", { class: "qr", role: "img", "aria-label": "QR code" }, svg);
+  } catch (err) {
+    return null;
+  }
+}
 
 // One change in a repair's history: when, who, and what.
 function auriIssuesHistoryLine(entry, first, company) {
@@ -238,6 +397,45 @@ class AuriIssuesSource {
   }
 }
 
+// The home's checks, as the hub sends them. Subscribing also has the hub sync with Hey Auri (unless it just did).
+class AuriChecksSource {
+  constructor(onChange) {
+    this._onChange = onChange;
+    this.status = null;
+    this.sessions = [];
+  }
+
+  async attach(hass) {
+    if (this._subscribed || !hass?.connection || !hass?.user?.is_admin) {
+      return;
+    }
+    this._subscribed = true;
+    try {
+      this._unsubscribe = await hass.connection.subscribeMessage(
+        (message) => {
+          this.status = message.status || {};
+          this.sessions = message.sessions || [];
+          this._onChange();
+        },
+        { type: `${AURI_CHECKS_WS}/subscribe` }
+      );
+    } catch (err) {
+      this._subscribed = false;
+      this.error = err?.message || String(err);
+    }
+  }
+
+  detach() {
+    this._unsubscribe?.();
+    this._unsubscribe = null;
+    this._subscribed = false;
+  }
+
+  find(id) {
+    return this.sessions.find((session) => session.session_id === id) || null;
+  }
+}
+
 const AURI_ISSUES_STYLE = `
   :host {
     --auri-inset-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
@@ -295,7 +493,7 @@ const AURI_ISSUES_STYLE = `
   .section { margin: 8px 0 0; font-size: 14px; color: var(--secondary-text-color); background: none; border: none;
     cursor: pointer; padding: 4px 0; text-align: left; }
   label { display: block; font-size: 13px; color: var(--secondary-text-color); margin: 8px 0 4px; }
-  input, textarea {
+  input, textarea, select {
     width: 100%; box-sizing: border-box; font: inherit; font-size: 16px; padding: 8px 10px; border-radius: 8px;
     border: 1px solid var(--divider-color); background: var(--card-background-color, #fff); color: var(--primary-text-color);
   }
@@ -365,6 +563,25 @@ const AURI_ISSUES_STYLE = `
   .consent { display: flex; gap: 10px; align-items: flex-start; margin-top: 12px; font-size: 14px; }
   .consent input { width: 20px; height: 20px; flex: 0 0 auto; margin: 2px 0 0; }
   a.phone { color: var(--primary-color); }
+  a.button { text-decoration: none; }
+  .subhead { font-size: 14px; font-weight: 500; color: var(--secondary-text-color); margin: 8px 0 0; }
+  .chip.count { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .chip.warn { background: #fff3e0; color: #8a4b00; }
+  .chip.good { background: #e8f5e9; color: #1b5e20; }
+  .finding { display: flex; flex-direction: column; gap: 6px; padding: 12px 0; border-top: 1px solid var(--divider-color); }
+  .card > .summary + .finding { border-top: none; }
+  .finding .media { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+  .finding .row { margin-top: 4px; }
+  .tile.wide { aspect-ratio: 16 / 9; }
+  .chapters { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }
+  .chapters .meta { margin: 0 4px 0 0; min-width: 64px; }
+  .chapter {
+    border: 1px solid var(--divider-color); background: var(--card-background-color, #fff); color: var(--primary-text-color);
+    border-radius: 14px; padding: 4px 12px; font: inherit; font-size: 13px; cursor: pointer;
+  }
+  .qr { width: 200px; max-width: 100%; background: #fff; border-radius: 8px; padding: 6px; margin-top: 10px; box-sizing: border-box; }
+  .qr svg { display: block; width: 100%; height: auto; }
+  input.link { font-family: monospace; font-size: 13px; margin-top: 8px; }
 `;
 
 // The sidebar page.
@@ -386,6 +603,21 @@ class AuriIssuesPanel extends HTMLElement {
     this._picked = new Set();
     this._fix = null;
     this._busy = false; // a repair change on its way to Hey Auri
+    // Home checks: the tab's data, the view open (null, "cleaners", "references" or a check's id), the owner's link,
+    // cleaners' links and the references (null until asked for, false when that failed), a new link shown once, the
+    // finding being added to an item, the decision being changed, "also put it on Home issues" by check.
+    this._checks = new AuriChecksSource(() => this._render());
+    this._checkView = null;
+    this._ownerLink = null;
+    this._links = null;
+    this._refs = null;
+    this._newLink = null;
+    this._pickingFor = null;
+    this._changing = null;
+    this._missedAdd = {};
+    this._cleanerAnyTime = false;
+    this._showReviewed = false;
+    this._checkBusy = false;
     const root = this.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     style.textContent = AURI_ISSUES_STYLE;
@@ -404,6 +636,7 @@ class AuriIssuesPanel extends HTMLElement {
     this._hass = hass;
     this._menu.hass = hass;
     this._source.attach(hass);
+    this._checks.attach(hass);
   }
 
   set narrow(narrow) {
@@ -414,11 +647,27 @@ class AuriIssuesPanel extends HTMLElement {
     this._panel = panel;
   }
 
-  // The item open in the page: /hey-auri-issues/<id> (the card links straight to one).
+  // The item open in the page: /hey-auri-issues/<id> (the card links straight to one). Home checks:
+  // /hey-auri-issues/checks (the tab), /checks/<check's id>, /checks/cleaners and /checks/references.
   set route(route) {
-    const id = String(route?.path || "").replace(/^\//, "").split("/")[0] || null;
-    if (id !== this._itemId) {
-      this._itemId = id;
+    const path = String(route?.path || "").replace(/^\//, "");
+    if (path !== this._routePath) {
+      this._routePath = path;
+      const parts = path.split("/");
+      const checks = parts[0] === "checks";
+      const view = checks ? parts[1] || null : null;
+      if (view !== this._checkView) {
+        // Asked for again each time: cleaners' links and the references are kept by Hey Auri.
+        this._links = view === "cleaners" ? null : this._links;
+        this._refs = view === "references" ? null : this._refs;
+        this._pickingFor = null;
+        this._changing = null;
+      }
+      this._checkView = view;
+      if (checks) {
+        this._tab = "checks";
+      }
+      this._itemId = checks ? null : parts[0] || null;
       this._confirm = null;
       // The browser's back button leaves picking and the confirm screen too (not while sending).
       if (!this._fix?.sending) {
@@ -432,11 +681,13 @@ class AuriIssuesPanel extends HTMLElement {
 
   connectedCallback() {
     this._source.attach(this._hass);
+    this._checks.attach(this._hass);
     this._render();
   }
 
   disconnectedCallback() {
     this._source.detach();
+    this._checks.detach();
   }
 
   _open(id) {
@@ -501,6 +752,8 @@ class AuriIssuesPanel extends HTMLElement {
     let tools;
     if (this._fix) {
       tools = this._fix.sending ? [] : [tool("mdi:arrow-left", AURI_ISSUES_TEXT.back, () => { this._fix = null; this._render(); })];
+    } else if (this._checkView) {
+      tools = [tool("mdi:arrow-left", AURI_ISSUES_TEXT.back, () => this._openCheck(null))];
     } else if (item) {
       tools = [tool("mdi:arrow-left", AURI_ISSUES_TEXT.back, () => this._open(null))];
     } else if (this._picking) {
@@ -514,6 +767,8 @@ class AuriIssuesPanel extends HTMLElement {
       page.append(auriIssuesEl("div", { class: "empty", text: this._source.error || AURI_ISSUES_TEXT.notReady }));
     } else if (this._fix) {
       page.append(...this._renderFix(items));
+    } else if (this._checkView) {
+      page.append(...this._renderCheckView(this._checkView, items));
     } else if (item) {
       page.append(...this._renderItem(item));
     } else {
@@ -581,14 +836,18 @@ class AuriIssuesPanel extends HTMLElement {
     const tab = (name, text) => auriIssuesEl("button", { class: "tab", type: "button", "aria-pressed": String(this._tab === name), text,
       onclick: () => { this._tab = name; this._render(); } });
     out.push(auriIssuesEl("div", { class: "row", style: "margin:0" },
-      auriIssuesEl("div", { class: "tabs", style: "flex:1 1 auto" }, tab("issues", AURI_ISSUES_TEXT.tabIssues), tab("repairs", AURI_ISSUES_TEXT.tabRepairs)),
-      open.some((x) => this._canFix(x))
+      auriIssuesEl("div", { class: "tabs", style: "flex:1 1 auto" }, tab("issues", AURI_ISSUES_TEXT.tabIssues), tab("repairs", AURI_ISSUES_TEXT.tabRepairs),
+        this._checksShown() ? tab("checks", AURI_CHECKS_TEXT.tab(this._checksToReview())) : null),
+      this._tab !== "checks" && open.some((x) => this._canFix(x))
         ? auriIssuesEl("button", { class: "button", type: "button",
             onclick: () => { this._picking = true; this._adding = false; this._tab = "issues"; this._picked.clear(); this._render(); } },
             auriIssuesIcon("mdi:hammer-wrench"), AURI_ISSUES_TEXT.fixForMe)
         : null));
     if (this._tab === "repairs") {
       return out.concat(this._renderRepairs(items));
+    }
+    if (this._tab === "checks") {
+      return out.concat(this._renderChecks());
     }
     const done = items.filter((x) => x.done).sort((a, b) => (b.done_at || "").localeCompare(a.done_at || ""));
     if (!open.length && !this._adding) {
@@ -920,6 +1179,8 @@ class AuriIssuesPanel extends HTMLElement {
     const badges = [];
     if (attachment.source === "guest") {
       badges.push(AURI_ISSUES_TEXT.fromGuest);
+    } else if (attachment.source === "walkthrough") {
+      badges.push(AURI_ISSUES_TEXT.fromCheck);
     }
     if (attachment.kind === "video" && attachment.seconds) {
       badges.push(`${Math.round(attachment.seconds)} s`);
@@ -936,10 +1197,16 @@ class AuriIssuesPanel extends HTMLElement {
   }
 
   _view(attachment) {
+    this._viewMedia(attachment.kind, attachment.url, attachment.thumb);
+  }
+
+  // A photo or video full screen; a video can start at a moment (a room in a check's joined video).
+  _viewMedia(kind, url, poster, start) {
     this._viewer?.remove();
-    const media = attachment.kind === "video"
-      ? auriIssuesEl("video", { src: attachment.url, controls: true, autoplay: true, playsinline: true, poster: attachment.thumb })
-      : auriIssuesEl("img", { src: attachment.url, alt: "" });
+    const media = kind === "video"
+      ? auriIssuesEl("video", { src: start ? `${url}#t=${Number(start).toFixed(1)}` : url, controls: true, autoplay: true, playsinline: true,
+          poster: poster || null })
+      : auriIssuesEl("img", { src: url, alt: "" });
     const close = () => {
       this._viewer?.remove();
       this._viewer = null;
@@ -951,6 +1218,601 @@ class AuriIssuesPanel extends HTMLElement {
       auriIssuesEl("button", { class: "close", type: "button", "aria-label": AURI_ISSUES_TEXT.cancel, onclick: close }, auriIssuesIcon("mdi:close"))
     );
     this.shadowRoot.append(this._viewer);
+  }
+
+  // ── Home checks: the Checks tab, a check, the cleaners and the references ──
+
+  _openCheck(view) {
+    auriIssuesNavigate(this, view ? `${AURI_ISSUES_PANEL}/checks/${view}` : `${AURI_ISSUES_PANEL}/checks`);
+  }
+
+  // The tab shows once the home has checks (or had some).
+  _checksShown() {
+    return Boolean(this._checks.status?.enabled || this._checks.sessions.length || this._tab === "checks");
+  }
+
+  _checksToReview() {
+    return this._checks.sessions.reduce((count, session) => count + (session.to_review || 0), 0);
+  }
+
+  _checkState(session) {
+    return session.kind === "reference" ? AURI_CHECKS_TEXT.reference : AURI_CHECKS_TEXT.state[session.state] || session.state || "";
+  }
+
+  _renderChecks() {
+    const text = AURI_CHECKS_TEXT;
+    const status = this._checks.status;
+    if (!status) {
+      return [auriIssuesEl("div", { class: "empty", text: text.loading })];
+    }
+    const out = [];
+    if (status.error) {
+      out.push(auriIssuesEl("div", { class: "hint", text: text.behind(status.error) }));
+    }
+    out.push(status.enabled ? this._renderStart(status) : auriIssuesEl("div", { class: "empty", text: text.off }));
+    const sessions = this._checks.sessions;
+    const live = sessions.filter((s) => ["open", "checking"].includes(s.state));
+    const review = sessions.filter((s) => !live.includes(s) && s.to_review > 0);
+    const rest = sessions.filter((s) => !live.includes(s) && !review.includes(s));
+    const heading = (words) => auriIssuesEl("div", { class: "subhead", text: words });
+    if (review.length) {
+      out.push(heading(text.toReview), ...review.map((s) => this._renderCheckRow(s)));
+    }
+    if (live.length) {
+      out.push(heading(text.underWay), ...live.map((s) => this._renderCheckRow(s)));
+    }
+    if (!sessions.length && status.enabled) {
+      out.push(auriIssuesEl("div", { class: "empty", text: text.none }));
+    }
+    if (rest.length) {
+      out.push(auriIssuesEl("button", { class: "section", type: "button", onclick: () => { this._showReviewed = !this._showReviewed; this._render(); } },
+        auriIssuesIcon(this._showReviewed ? "mdi:chevron-down" : "mdi:chevron-right"), text.reviewed(rest.length)));
+      if (this._showReviewed) {
+        out.push(...rest.map((s) => this._renderCheckRow(s)));
+      }
+    }
+    if (status.enabled) {
+      out.push(this._renderKeep(status));
+    }
+    return out;
+  }
+
+  // "Start a check": the owner's own link (12 hours) to the check page, opened here or scanned with a phone.
+  _renderStart(status) {
+    const text = AURI_CHECKS_TEXT;
+    const link = this._ownerLink && new Date(this._ownerLink.expires_at) > new Date() ? this._ownerLink : null;
+    const left = status.sessions_left ?? 0;
+    const qr = link ? auriQrCode(link.url) : null;
+    return auriIssuesEl("div", { class: "card" },
+      auriIssuesEl("div", { class: "summary", text: text.title }),
+      auriIssuesEl("div", { class: "meta", text: text.left(left) }),
+      auriIssuesEl("div", { class: "row" },
+        link
+          ? auriIssuesEl("a", { class: "button", href: link.url, target: "_blank", rel: "noopener noreferrer" }, auriIssuesIcon("mdi:open-in-new"), text.openPage)
+          : auriIssuesEl("button", { class: "button", type: "button", disabled: this._checkBusy || !left, onclick: () => this._startCheck() },
+              auriIssuesIcon("mdi:video-outline"), text.start),
+        auriIssuesEl("button", { class: "button plain", type: "button", text: text.cleaners, onclick: () => this._openCheck("cleaners") }),
+        auriIssuesEl("button", { class: "button plain", type: "button", text: text.references, onclick: () => this._openCheck("references") })),
+      ...(link
+        ? [auriIssuesEl("div", { class: "hint", text: text.until(auriIssuesWhen(link.expires_at)) }),
+           qr,
+           qr ? auriIssuesEl("div", { class: "hint", text: text.scan }) : null,
+           auriIssuesEl("div", { class: "row" }, auriIssuesEl("button", { class: "button plain", type: "button", text: text.done,
+             onclick: () => { this._ownerLink = null; this._render(); } }))]
+        : [auriIssuesEl("div", { class: "hint", text: text.startHint })]));
+  }
+
+  async _startCheck() {
+    this._checkBusy = true;
+    this._render();
+    const result = await this._ws({ type: `${AURI_CHECKS_WS}/owner_link`, language: this._hass?.language || "en" });
+    this._checkBusy = false;
+    if (result) {
+      this._ownerLink = result;
+    }
+    this._render();
+  }
+
+  _renderKeep(status) {
+    const box = auriIssuesEl("input", { type: "checkbox", checked: Boolean(status.keep_for_testing), disabled: this._checkBusy,
+      onchange: async (event) => {
+        const enabled = event.target.checked;
+        this._checkBusy = true;
+        const result = await this._ws({ type: `${AURI_CHECKS_WS}/keep_for_testing`, enabled });
+        this._checkBusy = false;
+        if (result === false) {
+          event.target.checked = !enabled;
+        }
+        this._render();
+      } });
+    return auriIssuesEl("div", { class: "card" }, auriIssuesEl("label", { class: "consent" }, box, auriIssuesEl("span", { text: AURI_CHECKS_TEXT.keep })));
+  }
+
+  _renderCheckRow(session) {
+    const still = session.findings.find((f) => f.still && f.to_review)?.still || session.findings.find((f) => f.still)?.still;
+    const open = () => this._openCheck(session.session_id);
+    return auriIssuesEl("div", { class: "card item", role: "button", tabindex: "0", onclick: open,
+        onkeydown: (event) => { if (event.key === "Enter") { event.preventDefault(); open(); } } },
+      auriIssuesEl("div", { class: "text" },
+        auriIssuesEl("div", { class: "summary", text: session.title }),
+        auriIssuesEl("div", { class: "meta" },
+          session.to_review ? auriIssuesEl("span", { class: "chip count", text: AURI_CHECKS_TEXT.reviewCount(session.to_review) }) : null,
+          auriIssuesEl("span", { class: "chip", text: this._checkState(session) }),
+          [auriIssuesWhen(session.created_at), (session.rooms || []).join(", ")].filter(Boolean).join(" · "))),
+      still ? auriIssuesEl("div", { class: "thumbs" }, auriIssuesEl("img", { src: still, alt: "", loading: "lazy" })) : null);
+  }
+
+  _renderCheckView(view, items) {
+    if (view === "cleaners") {
+      return this._renderCleaners();
+    }
+    if (view === "references") {
+      return this._renderReferences();
+    }
+    const session = this._checks.find(view);
+    if (!session) {
+      return [auriIssuesEl("div", { class: "empty", text: this._checks.status ? AURI_CHECKS_TEXT.gone : AURI_CHECKS_TEXT.loading })];
+    }
+    return this._renderCheckSession(session, items);
+  }
+
+  _renderCheckSession(session, items) {
+    const text = AURI_CHECKS_TEXT;
+    const copy = session.copy || {};
+    const notes = [];
+    if (copy.state === "copying") {
+      notes.push(text.copying);
+    } else if (copy.state === "failed") {
+      notes.push(text.copyFailed(copy.error));
+    } else if (copy.state === "expired") {
+      notes.push(text.expired);
+    }
+    if (session.error || session.groups.some((g) => g.error)) {
+      notes.push(text.partFailed);
+    }
+    const out = [auriIssuesEl("div", { class: "card" },
+      auriIssuesEl("div", { class: "summary", text: session.title }),
+      auriIssuesEl("div", { class: "meta" },
+        auriIssuesEl("span", { class: "chip", text: this._checkState(session) }),
+        [auriIssuesWhen(session.created_at), (session.rooms || []).join(", ")].filter(Boolean).join(" · ")),
+      ...notes.map((line) => auriIssuesEl("div", { class: "hint", text: line })))];
+    const finished = ["followup", "done"].includes(session.state);
+    if (session.kind === "check") {
+      if (session.findings.length) {
+        out.push(auriIssuesEl("div", { class: "card" }, auriIssuesEl("div", { class: "summary", text: text.found }),
+          ...session.findings.map((f) => this._renderFinding(session, f, items))));
+      } else if (finished) {
+        out.push(auriIssuesEl("div", { class: "card" }, auriIssuesEl("div", { class: "meta", text: text.nothing })));
+      }
+      if (session.known_again.length) {
+        out.push(auriIssuesEl("div", { class: "card" }, auriIssuesEl("div", { class: "summary", text: text.knownAgain }),
+          auriIssuesEl("div", { class: "row" }, ...session.known_again.map((item) =>
+            auriIssuesEl("button", { class: "button plain", type: "button", text: item.summary, onclick: () => this._open(item.id) })))));
+      }
+      if (session.requests.length) {
+        out.push(this._renderRequests(session));
+      }
+      const watch = this._renderWatch(session);
+      if (watch) {
+        out.push(watch);
+      }
+      if (session.role === "owner" && finished && (session.rooms || []).length) {
+        out.push(this._renderNewReference(session));
+      }
+      if (finished) {
+        out.push(this._renderMissed(session));
+      }
+    }
+    out.push(this._renderDeleteCheck(session));
+    return out;
+  }
+
+  _renderFinding(session, finding, items) {
+    const text = AURI_CHECKS_TEXT;
+    const tiles = [];
+    if (finding.still) {
+      tiles.push(auriIssuesEl("div", { class: "tile wide", role: "button", tabindex: "0",
+          onclick: () => this._viewMedia(finding.clip ? "video" : "photo", finding.clip || finding.still, finding.still) },
+        auriIssuesEl("img", { src: finding.still, alt: "", loading: "lazy" }),
+        finding.clip ? auriIssuesEl("ha-icon", { class: "play", icon: "mdi:play-circle" }) : null,
+        finding.time ? auriIssuesEl("span", { class: "badge", text: text.at(finding.time, finding.video) }) : null));
+    }
+    if (finding.photo) {
+      tiles.push(auriIssuesEl("div", { class: "tile wide", role: "button", tabindex: "0", onclick: () => this._viewMedia("photo", finding.photo) },
+        auriIssuesEl("img", { src: finding.photo, alt: "", loading: "lazy" }),
+        auriIssuesEl("span", { class: "badge", text: text.closerPhoto })));
+    }
+    const title = finding.object || text.kinds[finding.kind] || "";
+    return auriIssuesEl("div", { class: "finding" },
+      tiles.length ? auriIssuesEl("div", { class: "media" }, ...tiles) : null,
+      auriIssuesEl("div", { class: "summary", text: title }),
+      auriIssuesEl("div", { class: "meta" },
+        auriIssuesEl("span", { class: "chip", text: text.kinds[finding.kind] || finding.kind }),
+        finding.room ? auriIssuesEl("span", { class: "chip", text: finding.room }) : null,
+        finding.confidence === "low" ? auriIssuesEl("span", { class: "chip warn", text: text.lowConfidence }) : null,
+        finding.status === "confirmed" ? auriIssuesEl("span", { class: "chip warn", text: text.confirmed }) : null,
+        finding.status === "cleared" ? auriIssuesEl("span", { class: "chip good", text: text.cleared }) : null,
+        finding.source === "said" ? auriIssuesEl("span", { class: "chip", text: text.said }) : null),
+      finding.description && finding.description !== title ? auriIssuesEl("div", { text: finding.description }) : null,
+      finding.verdict_reason ? auriIssuesEl("div", { class: "meta", text: finding.verdict_reason }) : null,
+      this._renderDecision(session, finding, items));
+  }
+
+  // New item, add to an item, or not an issue; then what was decided (one put on Home issues stays so).
+  _renderDecision(session, finding, items) {
+    const text = AURI_CHECKS_TEXT;
+    const key = `${session.session_id}/${finding.id}`;
+    const decided = finding.decided;
+    const button = (words, onclick, plain = true) => auriIssuesEl("button", { class: `button${plain ? " plain" : ""}`, type: "button", text: words,
+      disabled: this._checkBusy, onclick });
+    if (decided && this._changing !== key) {
+      if (decided.decision === "not_an_issue") {
+        return auriIssuesEl("div", { class: "row" }, auriIssuesEl("span", { class: "chip", text: text.notAnIssue }),
+          button(text.change, () => { this._changing = key; this._render(); }));
+      }
+      const item = decided.item_id ? items.find((x) => x.id === decided.item_id) : null;
+      return auriIssuesEl("div", { class: "row" },
+        auriIssuesEl("span", { class: "chip good", text: decided.decision === "new" ? text.addedNew : text.addedTo(item?.summary) }),
+        item ? button(text.openItem, () => this._open(item.id)) : null);
+    }
+    const open = items.filter((x) => !x.done)
+      .sort((a, b) => Number(b.room === finding.room) - Number(a.room === finding.room) || (b.created_at || "").localeCompare(a.created_at || ""));
+    if (this._pickingFor === key && open.length) {
+      const field = `pick:${key}`;
+      const select = this._field("select", field, { "aria-label": text.pickItem });
+      for (const x of open) {
+        select.append(auriIssuesEl("option", { value: x.id, text: x.room ? `${x.summary} (${x.room})` : x.summary }));
+      }
+      select.value = open.some((x) => x.id === this._drafts[field]) ? this._drafts[field] : open[0].id;
+      return auriIssuesEl("div", {},
+        auriIssuesEl("label", { text: text.pickItem }), select,
+        auriIssuesEl("div", { class: "row" },
+          button(text.add, () => this._decide(session, finding, "add", select.value), false),
+          button(AURI_ISSUES_TEXT.cancel, () => { this._pickingFor = null; this._render(); })));
+    }
+    return auriIssuesEl("div", { class: "row" },
+      auriIssuesEl("button", { class: "button", type: "button", disabled: this._checkBusy, onclick: () => this._decide(session, finding, "new") },
+        auriIssuesIcon("mdi:plus"), text.newItem),
+      open.length ? button(text.addTo, () => { this._pickingFor = key; this._render(); }) : null,
+      button(text.notIssue, () => this._decide(session, finding, "not_an_issue")));
+  }
+
+  async _decide(session, finding, decision, itemId) {
+    if (this._checkBusy) {
+      return;
+    }
+    this._checkBusy = true;
+    this._render();
+    const result = await this._ws({ type: `${AURI_CHECKS_WS}/review`, session_id: session.session_id, finding_id: finding.id, decision,
+      ...(itemId ? { item_id: itemId } : {}) });
+    this._checkBusy = false;
+    if (result !== false) {
+      this._pickingFor = null;
+      this._changing = null;
+      this._forget(`pick:${session.session_id}/${finding.id}`);
+    }
+    this._render();
+  }
+
+  _renderRequests(session) {
+    const text = AURI_CHECKS_TEXT;
+    return auriIssuesEl("div", { class: "card" }, auriIssuesEl("div", { class: "summary", text: text.asked }),
+      ...session.requests.map((request) => auriIssuesEl("div", { class: "finding" },
+        auriIssuesEl("div", { text: request.ask }),
+        auriIssuesEl("div", { class: "meta" },
+          request.room ? auriIssuesEl("span", { class: "chip", text: request.room }) : null,
+          auriIssuesEl("span", { class: `chip${request.status === "answered" ? " good" : ""}`,
+            text: request.status === "answered" ? text.answered : text.notAnswered })),
+        request.photos.length
+          ? auriIssuesEl("div", { class: "grid small" }, ...request.photos.map((url) =>
+              auriIssuesEl("div", { class: "tile", role: "button", tabindex: "0", onclick: () => this._viewMedia("photo", url) },
+                auriIssuesEl("img", { src: url, alt: "", loading: "lazy" }))))
+          : null)));
+  }
+
+  // Today's video and the reference, each the rooms joined in order: a button per room starts it there.
+  _renderWatch(session) {
+    const text = AURI_CHECKS_TEXT;
+    const rows = [];
+    for (const group of session.groups) {
+      for (const [url, layout, label] of [[group.today, group.layout_today, text.today], [group.reference, group.layout_reference, text.theReference]]) {
+        if (!url) {
+          continue;
+        }
+        const seen = new Set();
+        const rooms = (layout || []).filter((span) => !seen.has(span.room) && seen.add(span.room));
+        rows.push(auriIssuesEl("div", { class: "chapters" }, auriIssuesEl("span", { class: "meta", text: label }),
+          ...(rooms.length ? rooms : [{ room: label, start: 0 }]).map((span) => auriIssuesEl("button", { class: "chapter", type: "button",
+            text: span.room, onclick: () => this._viewMedia("video", url, null, span.start) }))));
+      }
+    }
+    return rows.length ? auriIssuesEl("div", { class: "card" }, auriIssuesEl("div", { class: "summary", text: text.watch }), ...rows) : null;
+  }
+
+  _renderNewReference(session) {
+    const text = AURI_CHECKS_TEXT;
+    const prefix = `ref:${session.session_id}:`;
+    const asking = (this._confirm || "").startsWith(prefix) ? this._confirm.slice(prefix.length) : null;
+    const set = async (room) => {
+      this._confirm = null;
+      this._checkBusy = true;
+      this._render();
+      const result = await this._ws({ type: `${AURI_CHECKS_WS}/reference_set`, session_id: session.session_id, room });
+      this._checkBusy = false;
+      if (result !== false) {
+        auriIssuesToast(this, text.referenceQueued(room));
+      }
+      this._render();
+    };
+    return auriIssuesEl("div", { class: "card" },
+      auriIssuesEl("div", { class: "summary", text: text.newReference }),
+      auriIssuesEl("div", { class: "hint", text: text.newReferenceHint }),
+      asking
+        ? auriIssuesEl("div", { class: "row" },
+            auriIssuesEl("span", { class: "sure", text: text.newReferenceSure(asking) }),
+            auriIssuesEl("button", { class: "button", type: "button", text: text.replace, onclick: () => set(asking) }),
+            auriIssuesEl("button", { class: "button plain", type: "button", text: AURI_ISSUES_TEXT.no, onclick: () => { this._confirm = null; this._render(); } }))
+        : auriIssuesEl("div", { class: "row" }, ...session.rooms.map((room) => auriIssuesEl("button", { class: "button plain", type: "button", text: room,
+            disabled: this._checkBusy, onclick: () => { this._confirm = `${prefix}${room}`; this._render(); } }))));
+  }
+
+  _renderMissed(session) {
+    const text = AURI_CHECKS_TEXT;
+    const id = session.session_id;
+    const words = this._field("textarea", `missed:${id}`, { maxlength: "300", "aria-label": text.missedText, placeholder: text.missedText });
+    const room = this._field("input", `missed-room:${id}`, { type: "text", maxlength: "40", "aria-label": AURI_ISSUES_TEXT.room,
+      placeholder: AURI_ISSUES_TEXT.room, style: "margin-top:8px" });
+    const add = auriIssuesEl("input", { type: "checkbox", checked: Boolean(this._missedAdd[id]),
+      onchange: (event) => { this._missedAdd[id] = event.target.checked; } });
+    const send = async () => {
+      const said = words.value.trim();
+      if (!said || this._checkBusy) {
+        words.focus();
+        return;
+      }
+      const where = room.value.trim();
+      this._checkBusy = true;
+      this._render();
+      const result = await this._ws({ type: `${AURI_CHECKS_WS}/missed`, session_id: id, text: said, room: where,
+        add_item: Boolean(this._missedAdd[id]) });
+      this._checkBusy = false;
+      if (result !== false) {
+        this._forget(`missed:${id}`, `missed-room:${id}`);
+        this._missedAdd[id] = false;
+        auriIssuesToast(this, text.missedSent);
+      }
+      this._render();
+    };
+    return auriIssuesEl("div", { class: "card" },
+      auriIssuesEl("div", { class: "summary", text: text.missed }),
+      auriIssuesEl("div", { class: "hint", text: text.missedHint }),
+      session.missed.length
+        ? auriIssuesEl("ul", { class: "notes" }, ...session.missed.map((m) => auriIssuesEl("li", { text: m.room ? `${m.text} (${m.room})` : m.text })))
+        : null,
+      words, room,
+      auriIssuesEl("label", { class: "consent" }, add, auriIssuesEl("span", { text: text.alsoAdd })),
+      auriIssuesEl("div", { class: "row" }, auriIssuesEl("button", { class: "button", type: "button", text: text.send, disabled: this._checkBusy, onclick: send })));
+  }
+
+  _renderDeleteCheck(session) {
+    const text = AURI_CHECKS_TEXT;
+    const key = `delete:${session.session_id}`;
+    const remove = async () => {
+      this._confirm = null;
+      if (await this._ws({ type: `${AURI_CHECKS_WS}/delete`, session_id: session.session_id }) !== false) {
+        this._openCheck(null);
+      }
+    };
+    return auriIssuesEl("div", { class: "row" }, ...(this._confirm === key
+      ? [auriIssuesEl("span", { class: "sure", text: text.deleteCheckSure }),
+         auriIssuesEl("button", { class: "button danger", type: "button", text: AURI_ISSUES_TEXT.yes, onclick: remove }),
+         auriIssuesEl("button", { class: "button plain", type: "button", text: AURI_ISSUES_TEXT.no, onclick: () => { this._confirm = null; this._render(); } })]
+      : [auriIssuesEl("button", { class: "button plain", type: "button", text: text.deleteCheck, onclick: () => { this._confirm = key; this._render(); } })]));
+  }
+
+  // Cleaners' links: Hey Auri keeps them (a hash of each), so the list is asked for each time the view opens.
+  async _loadLinks() {
+    if (this._linksLoading) {
+      return;
+    }
+    this._linksLoading = true;
+    const result = await this._ws({ type: `${AURI_CHECKS_WS}/links` });
+    this._linksLoading = false;
+    this._links = result ? result.links || [] : false;
+    this._render();
+  }
+
+  _renderCleaners() {
+    const text = AURI_CHECKS_TEXT;
+    if (this._links === null) {
+      this._loadLinks();
+      return [auriIssuesEl("div", { class: "empty", text: text.loading })];
+    }
+    if (this._links === false) {
+      return [auriIssuesEl("div", { class: "empty", text: text.loadFailed }),
+        auriIssuesEl("div", { class: "row" }, auriIssuesEl("button", { class: "button plain", type: "button", text: text.tryAgain,
+          onclick: () => { this._links = null; this._render(); } }))];
+    }
+    const out = [];
+    if (this._newLink) {
+      out.push(this._renderLinkShare(this._newLink));
+    }
+    out.push(auriIssuesEl("div", { class: "hint", text: text.cleanersHint }));
+    out.push(...this._links.map((link) => this._renderCleaner(link)));
+    if (!this._links.length) {
+      out.push(auriIssuesEl("div", { class: "meta", text: text.noCleaners }));
+    }
+    out.push(this._renderAddCleaner());
+    return out;
+  }
+
+  _renderAddCleaner() {
+    const text = AURI_CHECKS_TEXT;
+    const name = this._field("input", "cleaner-name", { type: "text", maxlength: "60", autocomplete: "off", "aria-label": text.name });
+    const language = this._field("select", "cleaner-language", { "aria-label": text.language });
+    for (const [code, label] of text.languages) {
+      language.append(auriIssuesEl("option", { value: code, text: label }));
+    }
+    language.value = this._drafts["cleaner-language"] || "en";
+    const anyTime = auriIssuesEl("input", { type: "checkbox", checked: Boolean(this._cleanerAnyTime),
+      onchange: (event) => { this._cleanerAnyTime = event.target.checked; } });
+    const create = async () => {
+      const value = name.value.trim();
+      if (!value) {
+        name.focus();
+        return;
+      }
+      const chosen = language.value;
+      this._checkBusy = true;
+      this._render();
+      const result = await this._ws({ type: `${AURI_CHECKS_WS}/link_create`, name: value, language: chosen,
+        allow_any_time: Boolean(this._cleanerAnyTime) });
+      this._checkBusy = false;
+      if (result) {
+        this._forget("cleaner-name", "cleaner-language");
+        this._cleanerAnyTime = false;
+        this._newLink = { name: result.link?.name || value, url: result.url };
+        this._links = null;
+      }
+      this._render();
+    };
+    return auriIssuesEl("div", { class: "card" },
+      auriIssuesEl("div", { class: "summary", text: text.addCleaner }),
+      auriIssuesEl("label", { text: text.name }), name,
+      auriIssuesEl("label", { text: text.language }), language,
+      auriIssuesEl("label", { class: "consent" }, anyTime, auriIssuesEl("span", { text: text.anyTime })),
+      auriIssuesEl("div", { class: "row" }, auriIssuesEl("button", { class: "button", type: "button", text: text.create, disabled: this._checkBusy, onclick: create })));
+  }
+
+  _renderCleaner(link) {
+    const text = AURI_CHECKS_TEXT;
+    const language = (text.languages.find(([code]) => code === link.language) || [null, link.language])[1];
+    const asking = this._confirm === `rotate:${link.link_id}` ? "rotate" : this._confirm === `revoke:${link.link_id}` ? "revoke" : null;
+    const call = async (type, changes = {}) => {
+      this._confirm = null;
+      this._checkBusy = true;
+      this._render();
+      const result = await this._ws({ type: `${AURI_CHECKS_WS}/${type}`, link_id: link.link_id, ...changes });
+      this._checkBusy = false;
+      if (result) {
+        if (result.url) {
+          this._newLink = { name: link.name, url: result.url };
+        }
+        if (changes.approve_device) {
+          auriIssuesToast(this, text.phoneAllowed);
+        }
+        this._links = null;
+      }
+      this._render();
+    };
+    const button = (words, onclick, kind = "plain") => auriIssuesEl("button", { class: `button ${kind}`, type: "button", text: words,
+      disabled: this._checkBusy, onclick });
+    const anyTime = auriIssuesEl("input", { type: "checkbox", checked: Boolean(link.allow_any_time), disabled: this._checkBusy,
+      onchange: (event) => call("link_update", { allow_any_time: event.target.checked }) });
+    const actions = asking
+      ? [auriIssuesEl("span", { class: "sure", text: asking === "rotate" ? text.newLinkSure : text.removeSure(link.name) }),
+         button(asking === "rotate" ? text.newLink : text.remove, () => (asking === "rotate" ? call("link_update", { rotate: true }) : call("link_revoke")), "danger"),
+         button(AURI_ISSUES_TEXT.no, () => { this._confirm = null; this._render(); })]
+      : [link.bound ? button(text.allowPhone, () => call("link_update", { approve_device: true })) : null,
+         button(text.newLink, () => { this._confirm = `rotate:${link.link_id}`; this._render(); }),
+         button(text.remove, () => { this._confirm = `revoke:${link.link_id}`; this._render(); })];
+    return auriIssuesEl("div", { class: "card" },
+      auriIssuesEl("div", { class: "summary", text: link.name }),
+      auriIssuesEl("div", { class: "meta" },
+        auriIssuesEl("span", { class: "chip", text: language }),
+        auriIssuesEl("span", { class: "chip", text: link.allow_any_time ? text.always : text.between }),
+        link.bound ? text.onPhone(auriIssuesDate(link.bound_at)) : text.notOpened),
+      auriIssuesEl("label", { class: "consent" }, anyTime, auriIssuesEl("span", { text: text.anyTime })),
+      auriIssuesEl("div", { class: "row" }, ...actions));
+  }
+
+  // A cleaner's new link: shown this once (Hey Auri keeps only a hash of it, the hub nothing).
+  _renderLinkShare(newLink) {
+    const text = AURI_CHECKS_TEXT;
+    const url = newLink.url;
+    const field = auriIssuesEl("input", { type: "text", readonly: true, class: "link", value: url, "aria-label": text.linkFor(newLink.name),
+      onfocus: (event) => event.target.select() });
+    const copy = async () => {
+      try {
+        await navigator.clipboard.writeText(url);
+        auriIssuesToast(this, text.copied);
+      } catch (err) {
+        field.focus();
+        field.select();
+      }
+    };
+    const qr = auriQrCode(url);
+    return auriIssuesEl("div", { class: "card" },
+      auriIssuesEl("div", { class: "summary", text: text.linkFor(newLink.name) }),
+      auriIssuesEl("div", { class: "hint", text: text.linkOnce }),
+      field,
+      auriIssuesEl("div", { class: "row" },
+        auriIssuesEl("button", { class: "button", type: "button", onclick: copy }, auriIssuesIcon("mdi:content-copy"), text.copy),
+        navigator.share
+          ? auriIssuesEl("button", { class: "button plain", type: "button", text: text.share,
+              onclick: () => navigator.share({ title: text.emailSubject, url }).catch(() => {}) })
+          : null,
+        auriIssuesEl("a", { class: "button plain", text: text.email,
+          href: `mailto:?subject=${encodeURIComponent(text.emailSubject)}&body=${encodeURIComponent(text.emailBody(url))}` })),
+      qr,
+      auriIssuesEl("div", { class: "row" }, auriIssuesEl("button", { class: "button plain", type: "button", text: text.done,
+        onclick: () => { this._newLink = null; this._render(); } })));
+  }
+
+  async _loadReferences() {
+    if (this._refsLoading) {
+      return;
+    }
+    this._refsLoading = true;
+    const result = await this._ws({ type: `${AURI_CHECKS_WS}/references` });
+    this._refsLoading = false;
+    this._refs = result ? result.references || [] : false;
+    this._render();
+  }
+
+  _renderReferences() {
+    const text = AURI_CHECKS_TEXT;
+    if (this._refs === null) {
+      this._loadReferences();
+      return [auriIssuesEl("div", { class: "empty", text: text.loading })];
+    }
+    if (this._refs === false) {
+      return [auriIssuesEl("div", { class: "empty", text: text.loadFailed }),
+        auriIssuesEl("div", { class: "row" }, auriIssuesEl("button", { class: "button plain", type: "button", text: text.tryAgain,
+          onclick: () => { this._refs = null; this._render(); } }))];
+    }
+    const out = [auriIssuesEl("div", { class: "hint", text: text.refsHint })];
+    if (!this._refs.length) {
+      out.push(auriIssuesEl("div", { class: "empty", text: text.noRefs }));
+    }
+    const sorted = [...this._refs].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    for (const ref of sorted) {
+      const key = `deleteref:${ref.room}`;
+      const remove = async () => {
+        this._confirm = null;
+        this._checkBusy = true;
+        this._render();
+        const result = await this._ws({ type: `${AURI_CHECKS_WS}/reference_delete`, room: ref.room });
+        this._checkBusy = false;
+        if (result) {
+          this._refs = null;
+        }
+        this._render();
+      };
+      out.push(auriIssuesEl("div", { class: "card" },
+        auriIssuesEl("div", { class: "summary", text: ref.room }),
+        auriIssuesEl("div", { class: "meta", text: [auriChecksDuration(ref.seconds), text.savedOn(auriIssuesDate(ref.updated_at))].join(" · ") }),
+        auriIssuesEl("div", { class: "row" }, ...(this._confirm === key
+          ? [auriIssuesEl("span", { class: "sure", text: text.deleteRefSure(ref.room) }),
+             auriIssuesEl("button", { class: "button danger", type: "button", text: AURI_ISSUES_TEXT.yes, disabled: this._checkBusy, onclick: remove }),
+             auriIssuesEl("button", { class: "button plain", type: "button", text: AURI_ISSUES_TEXT.no, onclick: () => { this._confirm = null; this._render(); } })]
+          : [auriIssuesEl("button", { class: "button plain", type: "button", text: AURI_ISSUES_TEXT.delete,
+              onclick: () => { this._confirm = key; this._render(); } })]))));
+    }
+    if (this._checks.status?.enabled) {
+      out.push(this._renderStart(this._checks.status));
+    }
+    return out;
   }
 
   async _sendFiles(files) {
