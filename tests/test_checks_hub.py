@@ -372,6 +372,26 @@ async def test_videos_hey_auri_no_longer_has_are_not_asked_for(hass: HomeAssista
     assert checking.checks.local[SID]["copy"]["state"] == "expired"
 
 
+async def test_a_check_becomes_a_reference_only_while_hey_auri_has_its_videos(
+        hass: HomeAssistant, checking, hass_ws_client) -> None:
+    own = {"groups": False, "role": "owner", "who": ""}
+    _answer(checking.http, sync=_sync(sessions=[_session(**own), _session(session_id="s-kept", kept=True, **own)]))
+    await checking.checks.async_sync()
+    until = {s["session_id"]: s["cloud_until"] for s in checking.checks.payload()["sessions"]}
+    assert until == {SID: "2027-01-06T16:00:00+00:00", "s-kept": "2027-01-06T16:00:00+00:00"}  # the home doesn't keep
+    _answer(checking.http, sync={**_sync(), "keep_for_testing": True})
+    await checking.checks.async_sync()
+    until = {s["session_id"]: s["cloud_until"] for s in checking.checks.payload()["sessions"]}
+    assert until == {SID: "2027-01-06T16:00:00+00:00", "s-kept": "2027-12-30T16:00:00+00:00"}  # a year while it keeps
+
+    # Hey Auri's refusal, when the videos are gone anyway, reaches the panel in its words.
+    gone = "This check's videos are no longer in Hey Auri's cloud, so it can't become the reference now."
+    _answer(checking.http, reference_set=(410, {"error": "videos_gone", "message": gone}))
+    ws = await hass_ws_client(hass)
+    answer, _ = await _ws(ws, 1, type=f"{WS}/reference_set", session_id=SID, room="Kitchen")
+    assert answer["error"] == {"code": "videos_gone", "message": gone}
+
+
 async def test_a_copy_that_fails_is_tried_three_times(hass: HomeAssistant, checking) -> None:
     await _enabled(checking)
     for _ in range(4):
@@ -567,6 +587,10 @@ def test_what_the_phones_say() -> None:
         "Sam's home check found 1 thing to review. Part of it couldn't be compared.")
     assert notice_text({"event": "session_started", "who": "", "role": "cleaner"}, None) == "Your cleaner started a home check."
     assert notice_text({"event": "reference_saved", "rooms": []}, None) is None
+    assert notice_text({"event": "reference_failed", "rooms": ["Kitchen"]}, None) == (
+        "The new reference for Kitchen couldn't be saved: that check's videos are no longer in Hey Auri's cloud. Start a "
+        "check and choose the reference to film it again.")
+    assert notice_text({"event": "reference_failed", "rooms": []}, None) is None
     assert notice_text({"event": "something_new"}, None) is None
     assert checks_module.finding_seconds("1:05") == 65 and checks_module.finding_seconds("42.5") == 42.5
     assert checks_module.finding_seconds("1:75") is None and checks_module.finding_seconds("") is None

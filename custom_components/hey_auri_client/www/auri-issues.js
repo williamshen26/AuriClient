@@ -193,8 +193,9 @@ const AURI_CHECKS_TEXT = {
   savedOn: (date) => `saved ${date}`,
   deleteRefSure: (room) => `Delete the reference for ${room}? Checks of it can't be compared until a new one is filmed.`,
   keep:
-    "Help improve home checks: Hey Auri keeps this home's check videos for its own testing, for up to a year. " +
-    "Off: they're deleted from Hey Auri's cloud after 7 days.",
+    "Help improve home checks: Hey Auri keeps this home's check videos and photos for up to a year, to test its checks. " +
+    "Off: they're deleted from Hey Auri's cloud 7 days after each check; turning it off deletes the kept ones over 7 days " +
+    "old at once. Either way, each room's reference stays until you replace or delete it.",
   languages: [["en", "English"], ["zh", "中文"], ["es", "Español"], ["fr", "Français"], ["pt", "Português"], ["tl", "Tagalog"],
     ["vi", "Tiếng Việt"], ["ko", "한국어"], ["ja", "日本語"], ["pa", "ਪੰਜਾਬੀ"], ["hi", "हिन्दी"], ["ru", "Русский"]],
 };
@@ -1396,7 +1397,9 @@ class AuriIssuesPanel extends HTMLElement {
       if (watch) {
         out.push(watch);
       }
-      if (session.role === "owner" && finished && (session.rooms || []).length) {
+      // Only while Hey Auri still has the check's videos (7 days, or a year while the home keeps its checks).
+      const inCloud = !session.cloud_until || Date.parse(session.cloud_until) > Date.now();
+      if (session.role === "owner" && finished && inCloud && (session.rooms || []).length) {
         out.push(this._renderNewReference(session));
       }
       if (finished) {

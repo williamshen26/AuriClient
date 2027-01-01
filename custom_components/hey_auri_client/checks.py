@@ -70,6 +70,7 @@ FRESH = timedelta(seconds=30)  # the panel opening syncs, unless one just ran
 SINCE_OVERLAP = timedelta(minutes=1)  # Hey Auri's times are to the second: ask a minute back, and keep the newest
 KEEP_DAYS = 90  # a session and its media on the hub; what the owner put on Home issues stays
 CLOUD_DAYS = 7  # Hey Auri's copy of a session's media (its bucket's lifecycle)
+KEPT_CLOUD_DAYS = 365  # ... while the home keeps its checks for testing (AuriService check_service.media_until)
 COPY_TRIES = 3
 MEDIA_URL = "/api/hey_auri_client/check_media"
 MEDIA_FOLDER = ("hey_auri", "checks")
@@ -189,6 +190,10 @@ def notice_text(notice: Mapping[str, Any], session: Mapping[str, Any] | None) ->
     if event == "reference_saved":
         rooms = [clean(room, 40) for room in notice.get("rooms") or [] if clean(room, 40)]
         return f"The reference is saved for {', '.join(rooms)}." if rooms else None
+    if event == "reference_failed":
+        rooms = [clean(room, 40) for room in notice.get("rooms") or [] if clean(room, 40)]
+        return (f"The new reference for {', '.join(rooms)} couldn't be saved: that check's videos are no longer in Hey "
+                "Auri's cloud. Start a check and choose the reference to film it again.") if rooms else None
     return None
 
 
@@ -745,13 +750,24 @@ class AuriChecks:
         said = {m["text"] for m in missed}
         missed += [{key: m.get(key) for key in ("text", "room", "at")} for m in session.get("missed") or []
                    if isinstance(m, dict) and m.get("text") not in said]
+        cloud_until = self._cloud_until(session)
         return {
             **{key: session.get(key) for key in ("session_id", "kind", "state", "who", "role", "created_at", "done_at",
                                                  "updated_at", "rooms", "error", "kept")},
+            "cloud_until": cloud_until.isoformat() if cloud_until else None,
             "title": check_title(session), "findings": findings, "groups": groups, "requests": requests,
             "known_again": known, "missed": missed, "copy": local.get("copy"),
             "to_review": sum(1 for f in findings if f["to_review"]),
         }
+
+    def _cloud_until(self, session: Mapping[str, Any]) -> datetime | None:
+        """Until when Hey Auri still has a session's videos (as AuriService's media_until reckons it): CLOUD_DAYS after
+        it started, a year while the home keeps its checks for testing. After it, a check can't become a reference."""
+        created = dt_util.parse_datetime(str(session.get("created_at") or ""))
+        if created is None:
+            return None
+        keeps = session.get("kept") is True and self.status.get("keep_for_testing") is True
+        return created + timedelta(days=KEPT_CLOUD_DAYS if keeps else CLOUD_DAYS)
 
     # ── the owner's decisions ─────────────────────────────────────────────────
 
