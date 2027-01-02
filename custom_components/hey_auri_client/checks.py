@@ -76,6 +76,7 @@ MEDIA_URL = "/api/hey_auri_client/check_media"
 MEDIA_FOLDER = ("hey_auri", "checks")
 MAX_VIDEO_BYTES = 800 * 1024 * 1024  # a joined video: at most 9 minutes at 720p
 MAX_PHOTO_BYTES = 25 * 1024 * 1024
+MAX_REQUEST_VIDEO_BYTES = 200 * 1024 * 1024  # a request's one video: at most a minute at 720p
 DOWNLOAD_TIMEOUT_SECONDS = 1800
 FFMPEG_TIMEOUT_SECONDS = 120
 CLIP_BEFORE_SECONDS, CLIP_SECONDS = 2.0, 6.0  # a finding's clip: from just before its moment
@@ -377,7 +378,7 @@ class AuriChecks:
 
     def _local(self, session_id: str) -> dict[str, Any]:
         local = self.local.setdefault(session_id, {})
-        for name in ("files", "joined", "photos", "finding_media", "decisions"):
+        for name in ("files", "joined", "photos", "videos", "finding_media", "decisions"):
             local.setdefault(name, {})
         local.setdefault("missed", [])
         return local
@@ -565,16 +566,18 @@ class AuriChecks:
         return "reference" if str(finding.get("video")) == "1" else "today"
 
     def _wanted(self, session: Mapping[str, Any]) -> tuple[set[str], set[str], set[str]]:
-        """What a session's copy still lacks: joined videos (by group), photos (by upload), and the cuts of findings
-        whose video is here."""
+        """What a session's copy still lacks: joined videos (by group), photos and requests' videos (by upload), and the
+        cuts of findings whose video is here."""
         session_id = str(session.get("session_id") or "")
         local = self.local.get(session_id) or {}
         joined, photos, cuts = local.get("joined") or {}, local.get("photos") or {}, local.get("finding_media") or {}
+        videos = local.get("videos") or {}
         groups = {str(g.get("index")) for g in session.get("groups") or []
                   if isinstance(g, dict) and g.get("layout_today") and str(g.get("index")) not in joined}
         uploads = {str(u.get("id")) for u in session.get("uploads") or []
-                   if isinstance(u, dict) and u.get("kind") == "photo" and u.get("state") in ("ready", "answered")
-                   and str(u.get("id")) not in photos}
+                   if isinstance(u, dict) and u.get("state") in ("ready", "answered")
+                   and ((u.get("kind") == "photo" and str(u.get("id")) not in photos)
+                        or (u.get("kind") == "clip" and u.get("request_id") and str(u.get("id")) not in videos))}
         findings = {str(f.get("id")) for f in session.get("findings") or []
                     if isinstance(f, dict) and finding_seconds(f.get("time")) is not None and str(f.get("id")) not in cuts
                     and (joined.get(str(f.get("group"))) or {}).get(self._video_side(f))}
@@ -637,19 +640,24 @@ class AuriChecks:
                             await self._download(str(joined[side]), path, MAX_VIDEO_BYTES)
                             entry[side] = self._keep(session_id, path)
                     local["joined"][index] = entry
+                clips = {str(u.get("id")) for u in session.get("uploads") or [] if isinstance(u, dict) and u.get("kind") == "clip"}
                 for upload in answer.get("files") or []:
                     upload_id = str(upload.get("upload_id") or "")
-                    if upload.get("kind") != "photo" or upload_id not in uploads or not upload.get("url") \
-                            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", upload_id):
+                    if upload_id not in uploads or not upload.get("url") or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", upload_id):
                         continue
-                    path = folder / f"photo-{upload_id}.jpg"
-                    await self._download(str(upload["url"]), path, MAX_PHOTO_BYTES)
-                    local["photos"][upload_id] = self._keep(session_id, path)
+                    if upload.get("kind") == "photo" and upload_id not in clips:
+                        path = folder / f"photo-{upload_id}.jpg"
+                        await self._download(str(upload["url"]), path, MAX_PHOTO_BYTES)
+                        local["photos"][upload_id] = self._keep(session_id, path)
+                    elif upload.get("kind") == "clip" and upload_id in clips:  # a request's video (rooms' clips aren't wanted)
+                        path = folder / f"video-{upload_id}.mp4"
+                        await self._download(str(upload["url"]), path, MAX_REQUEST_VIDEO_BYTES)
+                        local["videos"][upload_id] = self._keep(session_id, path)
                 # What Hey Auri had nothing for won't come later: not asked for again.
                 for index in groups - set(local["joined"]):
                     local["joined"][index] = {}
-                for upload_id in uploads - set(local["photos"]):
-                    local["photos"][upload_id] = None
+                for upload_id in uploads - set(local["photos"]) - set(local["videos"]):
+                    local["videos" if upload_id in clips else "photos"][upload_id] = None
             await self._async_cut_findings(session_id, session, folder)
             local["copy"] = {"state": "done", "at": dt_util.utcnow().isoformat()} if fetch or before.get("state") != "expired" \
                 else before
@@ -719,6 +727,7 @@ class AuriChecks:
         url = lambda key: f"{MEDIA_URL}/{key}" if key else None  # noqa: E731
         decisions = local.get("decisions") or {}
         photos = local.get("photos") or {}
+        videos = local.get("videos") or {}
         findings = []
         for finding in session.get("findings") or []:
             finding_id = str(finding.get("id") or "")
@@ -729,6 +738,7 @@ class AuriChecks:
                                                      "time", "video", "status", "source", "verdict_reason")},
                 "still": url(media.get("still")), "clip": url(media.get("clip")),
                 "photo": url(photos.get(str(finding.get("photo_id")))) if finding.get("photo_id") else None,
+                "closer_video": url(videos.get(str(finding.get("video_id")))) if finding.get("video_id") else None,
                 "decided": decided, "to_review": _to_review(finding) and not decided,
             })
         groups = []
@@ -741,8 +751,11 @@ class AuriChecks:
         requests = []
         for request in session.get("requests") or []:
             answered = [u for u in uploads.values() if u.get("kind") == "photo" and u.get("request_id") == request.get("id")]
+            video = next((str(u.get("id")) for u in uploads.values() if u.get("kind") == "clip"
+                          and u.get("request_id") == request.get("id") and videos.get(str(u.get("id")))), None)
             requests.append({**{key: request.get(key) for key in ("id", "ask", "why", "room", "finding", "status")},
-                             "photos": [url(photos.get(str(u.get("id")))) for u in answered if photos.get(str(u.get("id")))]})
+                             "photos": [url(photos.get(str(u.get("id")))) for u in answered if photos.get(str(u.get("id")))],
+                             "video": url(videos.get(video)) if video else None})
         known = [{"id": item.id, "summary": item.summary} for item in
                  (self.items.get(str(i)) for i in session.get("known_again") or []) if item is not None]
         # What the owner said the check missed: the hub's own, and any Hey Auri has that the hub doesn't (a restore).

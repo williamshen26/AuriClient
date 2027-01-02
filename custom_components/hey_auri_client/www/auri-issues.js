@@ -127,9 +127,12 @@ const AURI_CHECKS_TEXT = {
   lowConfidence: "Not sure",
   confirmed: "A closer photo confirmed it",
   cleared: "A closer photo showed it's fine",
+  confirmedVideo: "A closer video confirmed it",
+  clearedVideo: "A closer video showed it's fine",
   said: "Said during the check",
   at: (time, video) => (video === 1 ? `Reference, ${time}` : time),
   closerPhoto: "Closer photo",
+  closerVideo: "Closer video",
   newItem: "New item",
   addTo: "Add to an item",
   notIssue: "Not an issue",
@@ -516,7 +519,7 @@ const AURI_ISSUES_STYLE = `
     display: flex; align-items: center; justify-content: center; text-align: center; font-size: 13px;
     color: var(--secondary-text-color); cursor: pointer;
   }
-  .tile img { width: 100%; height: 100%; object-fit: cover; }
+  .tile img, .tile video { width: 100%; height: 100%; object-fit: cover; }
   .tile .play { position: absolute; color: #fff; filter: drop-shadow(0 0 4px rgba(0, 0, 0, 0.7)); --mdc-icon-size: 40px; }
   .tile .badge {
     position: absolute; left: 6px; bottom: 6px; font-size: 11px; padding: 1px 6px; border-radius: 8px;
@@ -1425,6 +1428,13 @@ class AuriIssuesPanel extends HTMLElement {
         auriIssuesEl("img", { src: finding.photo, alt: "", loading: "lazy" }),
         auriIssuesEl("span", { class: "badge", text: text.closerPhoto })));
     }
+    if (finding.closer_video) {  // the video sent for the request that decided it
+      tiles.push(auriIssuesEl("div", { class: "tile wide", role: "button", tabindex: "0",
+          onclick: () => this._viewMedia("video", finding.closer_video) },
+        auriIssuesEl("video", { src: finding.closer_video, preload: "metadata", muted: true, playsinline: true }),
+        auriIssuesEl("ha-icon", { class: "play", icon: "mdi:play-circle" }),
+        auriIssuesEl("span", { class: "badge", text: text.closerVideo })));
+    }
     const title = finding.object || text.kinds[finding.kind] || "";
     return auriIssuesEl("div", { class: "finding" },
       tiles.length ? auriIssuesEl("div", { class: "media" }, ...tiles) : null,
@@ -1433,8 +1443,10 @@ class AuriIssuesPanel extends HTMLElement {
         auriIssuesEl("span", { class: "chip", text: text.kinds[finding.kind] || finding.kind }),
         finding.room ? auriIssuesEl("span", { class: "chip", text: finding.room }) : null,
         finding.confidence === "low" ? auriIssuesEl("span", { class: "chip warn", text: text.lowConfidence }) : null,
-        finding.status === "confirmed" ? auriIssuesEl("span", { class: "chip warn", text: text.confirmed }) : null,
-        finding.status === "cleared" ? auriIssuesEl("span", { class: "chip good", text: text.cleared }) : null,
+        finding.status === "confirmed"
+          ? auriIssuesEl("span", { class: "chip warn", text: finding.closer_video ? text.confirmedVideo : text.confirmed }) : null,
+        finding.status === "cleared"
+          ? auriIssuesEl("span", { class: "chip good", text: finding.closer_video ? text.clearedVideo : text.cleared }) : null,
         finding.source === "said" ? auriIssuesEl("span", { class: "chip", text: text.said }) : null),
       finding.description && finding.description !== title ? auriIssuesEl("div", { text: finding.description }) : null,
       finding.verdict_reason ? auriIssuesEl("div", { class: "meta", text: finding.verdict_reason }) : null,
@@ -1506,10 +1518,15 @@ class AuriIssuesPanel extends HTMLElement {
           request.room ? auriIssuesEl("span", { class: "chip", text: request.room }) : null,
           auriIssuesEl("span", { class: `chip${request.status === "answered" ? " good" : ""}`,
             text: request.status === "answered" ? text.answered : text.notAnswered })),
-        request.photos.length
+        request.photos.length || request.video
           ? auriIssuesEl("div", { class: "grid small" }, ...request.photos.map((url) =>
               auriIssuesEl("div", { class: "tile", role: "button", tabindex: "0", onclick: () => this._viewMedia("photo", url) },
-                auriIssuesEl("img", { src: url, alt: "", loading: "lazy" }))))
+                auriIssuesEl("img", { src: url, alt: "", loading: "lazy" }))),
+              request.video
+                ? auriIssuesEl("div", { class: "tile", role: "button", tabindex: "0", onclick: () => this._viewMedia("video", request.video) },
+                    auriIssuesEl("video", { src: request.video, preload: "metadata", muted: true, playsinline: true }),
+                    auriIssuesEl("ha-icon", { class: "play", icon: "mdi:play-circle" }))
+                : null)
           : null)));
   }
 

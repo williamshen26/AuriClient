@@ -392,6 +392,47 @@ async def test_a_check_becomes_a_reference_only_while_hey_auri_has_its_videos(
     assert answer["error"] == {"code": "videos_gone", "message": gone}
 
 
+async def test_a_requests_video_is_copied_and_shown_under_the_request_and_its_finding(
+    hass: HomeAssistant, checking, hass_client_no_auth, hass_ws_client
+) -> None:
+    await _enabled(checking)
+    findings = _findings()
+    findings[2].update(status="confirmed", video_id="u4", verdict_reason="The video shows it dripping.")
+    session = _session(
+        groups=False, findings=findings,
+        requests=[{"id": "r1", "ask": "Film the dishwasher door while it runs", "why": "", "room": "Kitchen", "finding": "f3",
+                   "status": "answered", "video_id": "u4"}],
+        uploads=[{"id": "u2", "kind": "clip", "room": "Kitchen", "state": "ready", "seconds": 30, "quick": []},
+                 {"id": "u4", "kind": "clip", "room": "Kitchen", "state": "answered", "seconds": 42, "quick": [],
+                  "request_id": "r1"}])
+    _answer(checking.http, sync=_sync(sessions=[session]), media={
+        "files": [{"upload_id": "u2", "kind": "clip", "room": "Kitchen", "url": f"{MEDIA}/u2.cut.mp4"},
+                  {"upload_id": "u4", "kind": "clip", "room": "Kitchen", "url": f"{MEDIA}/u4.cut.mp4?X-Amz-Signature=abc"}],
+        "joined": []})
+    checking.http.get(f"{MEDIA}/u4.cut.mp4?X-Amz-Signature=abc", content=b"the request's video")
+    await checking.checks.async_sync()
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    folder = checking.tmp_path / "media" / "hey_auri" / "checks" / SID
+    assert sorted(p.name for p in folder.iterdir()) == ["video-u4.mp4"]  # a room's own clip isn't copied
+    assert (folder / "video-u4.mp4").read_bytes() == b"the request's video"
+    ws = await hass_ws_client(hass)
+    answer, _ = await _ws(ws, 1, type=f"{WS}/subscribe")
+    assert answer["success"]
+    shown = (await ws.receive_json())["event"]["sessions"][0]
+    video = shown["requests"][0]["video"]
+    assert video.startswith("/api/hey_auri_client/check_media/") and shown["requests"][0]["photos"] == []
+    assert shown["findings"][2]["closer_video"] == video and shown["findings"][0]["closer_video"] is None
+    response = await (await hass_client_no_auth()).get(video)
+    assert response.status == 200 and await response.read() == b"the request's video"
+
+    # Copied once: the next sync asks for nothing more.
+    _answer(checking.http, sync=_sync(sessions=[session]))
+    await checking.checks.async_sync()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert _sent(checking.http, "media") == []
+
+
 async def test_a_copy_that_fails_is_tried_three_times(hass: HomeAssistant, checking) -> None:
     await _enabled(checking)
     for _ in range(4):
